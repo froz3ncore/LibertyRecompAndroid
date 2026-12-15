@@ -1,6 +1,7 @@
 #include "gta4_font_selection_trace.h"
 #include "gta4_font_selection_policy.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -18,9 +19,14 @@
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
 #include <rex/filesystem.h>
+#include <rex/graphics/gta4_native/zh_menu.h>
+#include <rex/graphics/gta4_native/zh_full.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include "gta4_init.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(gta4_trace_font_selection, false, "GTA IV/Diagnostics",
                     "Bounded text-role, actual glyph-cell, and font texture binding observations")
@@ -62,6 +68,9 @@ uint32_t Read32(uint8_t* base, uint32_t address) {
 }
 uint8_t Read8(uint8_t* base, uint32_t address) {
   return *rex::memory::GuestPtr(base, address);
+}
+[[maybe_unused]] void Write8(uint8_t* base, uint32_t address, uint8_t value) {
+  *rex::memory::GuestPtr(base, address) = value;
 }
 uint32_t Episode(uint8_t* base) {
   return Readable(base, kEpisode, 4) ? Read32(base, kEpisode) : UINT32_MAX;
@@ -261,7 +270,358 @@ extern "C" void sub_821F2ED0(PPCContext& ctx, uint8_t* base) {
       state.font == expected.font && state.bank == expected.bank);
 }
 
+// This one caller explicitly spills r28 (cursor) and r25 (exclusive end).
+// Keep the stock line measurement, anchor, font binding, colour and effects.
+static bool DrawMenuLabel(PPCContext& ctx, uint8_t* base) {
+  using namespace gta4::zh_menu;
+  const auto start = batch_start, pos = ctx.r28.u32, end = ctx.r25.u32;
+  if (ctx.lr != 0x821F5978 || pos < start || pos >= end || end - start > 512 ||
+      Read32(base, kGlyphState + 44)) return false;
+  const auto* bytes = reinterpret_cast<const char*>(rex::memory::GuestPtr(base, start));
+  const Label label = Match({bytes, end - start}, pos - start);
+  if (!label.count || Episode(base) != 0 ||
+      !REXCVAR_QUERY(bool, gta4_native_vector_fonts)) return false;
+  Run run{label, 0};
+  PPCContext measure = ctx;
+  for (char c : label.text) {
+    measure.r3.u64 = c - 32;
+    measure.r4.u64 = 1;
+    __imp__sub_821F1588(measure, base);
+    run.width += float(measure.f1.f64);
+  }
+  if (!(run.width > 0 && run.width <= 1)) return false;
+  auto* previous = drawing;
+  drawing = &run;
+  __imp__sub_821F1EE0(ctx, base);
+  drawing = previous;
+  // The caller performs the final increment. Never skip the English text
+  // when the renderer declined the replacement or the first glyph was culled.
+  if (run.drawn) ctx.r28.u64 = pos + label.text.size() - 1;
+  return true;
+}
+
+static std::optional<gta4::zh_full::Entry> LookupEnglishOrTemplate(
+    const gta4::zh_full::Data& data, std::string_view source, std::string& storage) {
+  if (auto hit = data.LookupEnglish(source)) return hit;
+  // Runtime-composed text: the engine substituted dynamic numbers into a GXT
+  // template ("Save File ~1~ Not Present" -> "Save File 2 Not Present").
+  // Rebuild the template by turning digit runs back into ~N~, look it up,
+  // and put the captured digits back into the translation.
+  std::string pattern;
+  std::vector<std::string_view> args;
+  for (size_t p = 0; p < source.size();) {
+    const char c = source[p];
+    if (c == '~') {
+      const size_t close = source.find('~', p + 1);
+      const size_t stop = close == std::string_view::npos ? source.size() : close + 1;
+      pattern.append(source.substr(p, stop - p));
+      p = stop;
+      continue;
+    }
+    if (c >= '0' && c <= '9') {
+      size_t e = p;
+      while (e < source.size() && source[e] >= '0' && source[e] <= '9') ++e;
+      args.emplace_back(source.substr(p, e - p));
+      pattern += "~" + std::to_string(args.size()) + "~";
+      p = e;
+      continue;
+    }
+    pattern += c;
+    ++p;
+  }
+  if (args.empty()) return std::nullopt;
+  auto tmpl = data.LookupEnglish(pattern);
+  if (!tmpl || tmpl->chinese.empty()) return std::nullopt;
+  std::string filled;
+  for (size_t p = 0; p < tmpl->chinese.size();) {
+    const char c = tmpl->chinese[p];
+    if (c == '~') {
+      const size_t close = tmpl->chinese.find('~', p + 1);
+      if (close != std::string_view::npos && close > p + 1) {
+        const std::string_view body = tmpl->chinese.substr(p + 1, close - p - 1);
+        size_t k = 0;
+        bool numeric = !body.empty() && body.size() <= 2;
+        for (char d : body) {
+          if (d < '0' || d > '9') {
+            numeric = false;
+            break;
+          }
+          k = k * 10 + size_t(d - '0');
+        }
+        if (numeric && k >= 1 && k <= args.size()) {
+          filled.append(args[k - 1]);
+          p = close + 1;
+          continue;
+        }
+      }
+      const size_t stop = close == std::string_view::npos ? tmpl->chinese.size() : close + 1;
+      filled.append(tmpl->chinese.substr(p, stop - p));
+      p = stop;
+      continue;
+    }
+    filled += c;
+    ++p;
+  }
+  storage = std::move(filled);
+  return gta4::zh_full::Entry{source, storage, tmpl->key_hash, tmpl->table_idx};
+}
+
+// Full Chinese pack: whole-string replacement at the draw-batch layer. The
+// batch carries the GXT string verbatim (including '~' commands), so an exact
+// English match is unambiguous for 29676 strings. The pack also stores the
+// exact (table,key) map for a future lookup-layer hook; when only the rendered
+// string is available this fallback is used. Chinese bytes never overwrite
+// guest memory: the replacement run is drawn by sub_821F1670 instead.
+static bool DrawFullLabel(PPCContext& ctx, uint8_t* base) {
+  using namespace gta4::zh_full;
+  const auto* data = Data::Load();
+  if (!data) return false;
+  const auto start = batch_start, pos = ctx.r28.u32, end = ctx.r25.u32;
+  if (ctx.lr != 0x821F5978 || pos < start || pos >= end || end - start > 4096 ||
+      Read32(base, kGlyphState + 44)) return false;
+  const auto* bytes = reinterpret_cast<const char*>(rex::memory::GuestPtr(base, start));
+  const std::string_view batch(bytes, end - start);
+  const size_t cursor = pos - start;
+  // Find the NUL-terminated record containing `cursor`. Retail sub_821F5788
+  // consumes leading '~...~' commands (such as '~z~' on 24k+ subtitles, '~s~',
+  // '~r~', or leading icon commands) before calling sub_821F1EE0 on the first
+  // printable byte, so walk any leading '~...~' tags from `rec` to verify
+  // `cursor` is at the logical start of the record rather than mid-sentence.
+  size_t rec = 48;
+  size_t source_start = 0;
+  size_t source_end = 0;
+  std::string_view source;
+  std::vector<std::string_view> leading_icons;
+  while (rec <= cursor && rec < batch.size()) {
+    size_t e = batch.find('\0', rec);
+    if (e == std::string_view::npos) e = batch.size();
+    if (cursor >= e) {
+      rec = ((e + 4) & ~size_t(3)) + 48;
+      continue;
+    }
+    size_t p = rec;
+    while (p < cursor && batch[p] == '~') {
+      const size_t close = batch.find('~', p + 1);
+      if (close == std::string_view::npos || close + 1 > cursor) break;
+      const std::string_view tok = batch.substr(p, close + 1 - p);
+      if (GTA4_ZhFullLookupIconToken(ctx, base, tok) != 0)
+        leading_icons.push_back(tok);
+      p = close + 1;
+    }
+    if (p == cursor) {
+      auto text = batch.substr(rec, e - rec);
+      while (!text.empty() && text.front() == ' ') text.remove_prefix(1);
+      while (!text.empty() && text.back() == ' ') text.remove_suffix(1);
+      const size_t t_start = size_t(text.data() - batch.data());
+      const size_t t_end = t_start + text.size();
+      if (!text.empty() && cursor < t_end) {
+        source = text;
+        source_start = t_start;
+        source_end = t_end;
+      }
+    }
+    break;
+  }
+  if (source.empty()) return false;
+  if (Episode(base) != 0 || Read32(base, kGlyphState + 44) ||
+      !REXCVAR_QUERY(bool, gta4_native_vector_fonts)) {
+#ifdef __ANDROID__
+    static std::atomic<unsigned> rejects{0};
+    if (rejects.fetch_add(1, std::memory_order_relaxed) < 24) {
+      char head[97] = {};
+      const size_t n = std::min<size_t>(source.size(), 96);
+      for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(source[i]);
+        head[i] = (c >= 32 && c < 127) ? char(c) : '?';
+      }
+      __android_log_print(ANDROID_LOG_WARN, "zh-full",
+                          "reject episode=%u symbol=%u cvar=%d bytes=%zu text=%s",
+                          Episode(base), Read32(base, kGlyphState + 44),
+                          int(REXCVAR_QUERY(bool, gta4_native_vector_fonts)), source.size(),
+                          head);
+    }
+#endif
+    return false;
+  }
+  std::string slice_storage;
+  std::string tmpl_storage;
+  bool fragment = false;
+  auto hit = LookupEnglishOrTemplate(*data, source, tmpl_storage);
+  if (!hit) {
+    // Wrapped line fragment: the engine split a full submitted sentence at
+    // spaces before reaching the batch, so no full string matches. Trace the
+    // fragment back to a recently submitted HUD sentence and cut the matching
+    // proportional slice of its Chinese translation for this line.
+    const auto recent = RecentSubmitted();
+    for (const auto& full_raw : recent) {
+      std::string_view full = full_raw;
+      while (!full.empty() && full.front() == ' ') full.remove_prefix(1);
+      while (!full.empty() && full.back() == ' ') full.remove_suffix(1);
+      if (full.size() <= source.size() || full.size() > 2048) continue;
+      // Compare with zero-width '~' commands removed so fragments stay
+      // alignable whether or not the engine kept the commands inline.
+      std::string vf, vs;
+      std::vector<size_t> vf_start, vf_len;
+      for (size_t p = 0; p < full.size();) {
+        const Token t = NextToken(full, p, data);
+        if (t.kind == TokenKind::kEnd || !t.bytes) break;
+        if (t.kind == TokenKind::kCommand) continue;
+        const size_t at = p - t.bytes;
+        for (size_t i = 0; i < t.bytes; ++i) {
+          vf += full[at + i];
+          vf_start.push_back(at + i);
+          vf_len.push_back(1);
+        }
+      }
+      for (size_t p = 0; p < source.size();) {
+        const Token t = NextToken(source, p, data);
+        if (t.kind == TokenKind::kEnd || !t.bytes) break;
+        if (t.kind == TokenKind::kCommand) continue;
+        vs.append(source, p - t.bytes, t.bytes);
+      }
+      if (vs.size() < 2 || vs.size() >= vf.size()) continue;
+      size_t at = 0, found = std::string::npos;
+      while (true) {
+        at = vf.find(vs, at);
+        if (at == std::string::npos) break;
+        const bool head_ok = at == 0 || vf[at - 1] == ' ';
+        const size_t e = at + vs.size();
+        const bool tail_ok = e == vf.size() || vf[e] == ' ';
+        if (head_ok && tail_ok) { found = at; break; }
+        at += 1;
+      }
+      if (found == std::string::npos) continue;
+      std::string full_tmpl_storage;
+      auto full_hit = LookupEnglishOrTemplate(*data, full, full_tmpl_storage);
+      if (!full_hit) continue;
+      const size_t begin = vf_start[found];
+      const size_t end = vf_start[found + vs.size() - 1] + vf_len[found + vs.size() - 1];
+      std::string slice = SliceChinese(full, full_hit->chinese, begin, end, *data);
+      if (slice.empty()) continue;
+      slice_storage = std::move(slice);
+      hit = Entry{source, slice_storage, full_hit->key_hash, full_hit->table_idx};
+      fragment = true;
+      break;
+    }
+  }
+  if (!hit) {
+#ifdef __ANDROID__
+    static std::atomic<unsigned> misses{0};
+    static std::mutex miss_mutex;
+    static std::unordered_set<uint64_t> seen;
+    const uint64_t h = XXH64(source.data(), source.size(), 0);
+    bool fresh = false;
+    {
+      std::lock_guard<std::mutex> lock(miss_mutex);
+      if (seen.size() < 200 && seen.insert(h).second) fresh = true;
+    }
+    if (fresh && misses.fetch_add(1, std::memory_order_relaxed) < 200) {
+      char head[97] = {};
+      const size_t n = std::min<size_t>(source.size(), 96);
+      for (size_t i = 0; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(source[i]);
+        head[i] = (c >= 32 && c < 127) ? char(c) : '?';
+      }
+      __android_log_print(ANDROID_LOG_WARN, "zh-full",
+                          "miss bytes=%zu text=%s", source.size(), head);
+    }
+#endif
+    return false;
+  }
+
+  // If retail already drew leading icon commands (before `cursor`), drop the
+  // matching prefix from `chinese_run` so the icon is not drawn twice.
+  std::string_view chinese_run = hit->chinese;
+  for (std::string_view icon_tok : leading_icons) {
+    if (chinese_run.starts_with(icon_tok)) {
+      chinese_run.remove_prefix(icon_tok.size());
+    }
+  }
+  if (chinese_run.empty()) return false;
+
+  // Measure only the visible retail characters starting at `cursor`: leading
+  // '~' commands (and any icons retail already drew before `cursor`) take no
+  // advance in the remaining span, while inline icons after `cursor` do.
+  float width = 0;
+  const size_t measure_from = cursor > source_start ? cursor - source_start : 0;
+  for (size_t p = measure_from; p < source.size();) {
+    const Token t = NextToken(source, p);
+    if (t.kind == TokenKind::kEnd || !t.bytes) break;
+    if (t.kind == TokenKind::kCommand || t.kind == TokenKind::kPadIcon) {
+      const uint32_t sym = GTA4_ZhFullLookupIconToken(
+          ctx, base, source.substr(p - t.bytes, t.bytes));
+      if (sym) width += GTA4_ZhFullSymbolAdvance(base, sym);
+      continue;
+    }
+    if (t.kind != TokenKind::kAscii || t.byte < 32) continue;
+    PPCContext measure = ctx;
+    measure.r3.u64 = uint64_t(t.byte) - 32;
+    measure.r4.u64 = 1;
+    __imp__sub_821F1588(measure, base);
+    const float advance = float(measure.f1.f64);
+    if (advance > 0) width += advance;
+  }
+  if (!(width > 0 && width <= 2.0f)) return false;
+
+#ifdef __ANDROID__
+  // Diagnostic: log the matched fragment/slice so the hint segment mapping is
+  // visible on device (limited to a handful of distinct sources).
+  {
+    static std::mutex flog_mutex;
+    static std::unordered_set<uint64_t> flog_seen;
+    const uint64_t fkey = XXH64(chinese_run.data(), chinese_run.size(), fragment ? 1 : 0) ^
+                          (XXH64(source.data(), source.size(), 2) >> 1);
+    bool flog_fresh = false;
+    {
+      std::lock_guard<std::mutex> lock(flog_mutex);
+      flog_fresh = flog_seen.size() < 64 && flog_seen.insert(fkey).second;
+    }
+    if (flog_fresh) {
+      char src[97] = {}, slc[97] = {};
+      const size_t sn = std::min<size_t>(source.size(), 96);
+      for (size_t i = 0; i < sn; ++i) {
+        const unsigned char c = static_cast<unsigned char>(source[i]);
+        src[i] = (c >= 32 && c < 127) ? char(c) : '?';
+      }
+      size_t si = 0;
+      for (size_t p = 0; p < chinese_run.size() && si + 2 < sizeof(slc);) {
+        const Token t = NextToken(chinese_run, p, data);
+        if (t.kind == TokenKind::kEnd || !t.bytes) break;
+        if (t.kind == TokenKind::kAscii) slc[si++] = (t.byte >= 32 && t.byte < 127) ? char(t.byte) : '?';
+        else if (t.kind == TokenKind::kCommand || t.kind == TokenKind::kPadIcon) {
+          slc[si++] = '<'; slc[si++] = 'C'; slc[si++] = '>';
+        } else { slc[si++] = '#'; }
+      }
+      __android_log_print(ANDROID_LOG_WARN, "zh-full",
+                          "frag=%d src='%s' slice_units=%zu slice='%s' width=%.4f",
+                          int(fragment), src, size_t(0), slc, double(width));
+    }
+  }
+#endif
+
+  Run run{chinese_run, width, float(ctx.f2.f64)};
+  run.left_align = fragment;
+  run.guest_source = start + uint32_t(source_start);
+  run.guest_source_len = uint32_t(source.size());
+  auto* previous = drawing;
+  drawing = &run;
+  // Every Chinese glyph is baked into font1, font2 AND font3 at the same cell,
+  // so whichever atlas this batch bound already holds the glyph. No glyph-state
+  // rewriting is needed (doing so was unsafe: it could not change the texture
+  // the draw call actually used).
+  __imp__sub_821F1EE0(ctx, base);
+  drawing = previous;
+  // Skip to the end of the English record (`source_end - 1`, NOT `pos + size - 1`)
+  // so leading commands consumed before `pos` never overshoot the NUL terminator.
+  if (run.drawn) ctx.r28.u64 = start + source_end - 1;
+  return run.drawn;
+}
+
 extern "C" void sub_821F1EE0(PPCContext& ctx, uint8_t* base) {
+  if (gta4::zh_full::batch_start && DrawFullLabel(ctx, base)) return;
+  if (gta4::zh_menu::batch_start &&
+      (ctx.r5.u32 == 'N' - 32 || ctx.r5.u32 == 'S' - 32 || ctx.r5.u32 == 'G' - 32) &&
+      DrawMenuLabel(ctx, base)) return;
   if (!Enabled() || !Readable(base, kGlyphState, 48)) {
     __imp__sub_821F1EE0(ctx, base);
     return;

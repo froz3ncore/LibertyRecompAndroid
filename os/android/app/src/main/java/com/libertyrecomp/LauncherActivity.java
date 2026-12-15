@@ -129,6 +129,7 @@ public class LauncherActivity extends Activity {
         refreshStatus();
         if (mInstallerReady) refreshInstall();
         refreshCrash();
+        refreshGraphicsSummary();
         mMain.removeCallbacks(mStopDebugLog);
         mMain.postDelayed(mStopDebugLog, 10000);
     }
@@ -203,6 +204,7 @@ public class LauncherActivity extends Activity {
 
     private TextView mStatus;
     private TextView mLastLaunch;
+    private TextView mGraphicsSummary;
 
     private View buildLayout() {
         int pad = dp(20);
@@ -261,6 +263,16 @@ public class LauncherActivity extends Activity {
         LinearLayout.LayoutParams debugParams = new LinearLayout.LayoutParams(dp(260), dp(44));
         debugParams.topMargin = dp(10);
         left.addView(debugPlay, debugParams);
+
+        Button graphics = button("Graphics settings", false);
+        graphics.setOnClickListener(v -> showGraphicsSettings());
+        LinearLayout.LayoutParams graphicsParams = new LinearLayout.LayoutParams(dp(260), dp(44));
+        graphicsParams.topMargin = dp(10);
+        left.addView(graphics, graphicsParams);
+
+        mGraphicsSummary = text("", 11, R.color.picker_muted);
+        mGraphicsSummary.setGravity(Gravity.CENTER);
+        left.addView(mGraphicsSummary, matchWrap(dp(4)));
 
         Button perfTest = button("Performance test settings", false);
         perfTest.setOnClickListener(v -> showPerformanceTestSettings());
@@ -1024,6 +1036,428 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    // -------------------------------------------------------- graphics settings
+
+    private static final String[] RES_VALUES = {"auto", "540p", "720p", "900p", "1080p"};
+    private static final String[] RES_LABELS = {
+            "In-game / Default", "540p (960x540)", "720p (1280x720)",
+            "900p (1600x900)", "1080p (1920x1080)"};
+
+    private static final String[] UPSCALER_VALUES = {
+            "auto", "native", "fsr1_quality", "fsr1_balanced", "fsr3_quality", "fsr3_balanced"};
+    private static final String[] UPSCALER_LABELS = {
+            "In-game / Default", "Native (Off)", "FSR 1 · Quality",
+            "FSR 1 · Balanced", "FSR 3.1 · Quality (Experimental)",
+            "FSR 3.1 · Balanced (Experimental)"};
+
+    private static final String[] AA_VALUES = {"auto", "off", "fxaa", "smaa"};
+    private static final String[] AA_LABELS = {"In-game / Default", "Off", "FXAA", "SMAA"};
+
+    private static final String[] FPS_VALUES = {"auto", "30", "40", "60", "0"};
+    private static final String[] FPS_LABELS = {
+            "In-game / Default", "30 FPS (VSync)", "40 FPS (VSync)",
+            "60 FPS (VSync)", "Unlocked"};
+
+    private static final String[] DRAW_VALUES = {"dynamic", "1.0", "0.8"};
+    private static final String[] DRAW_LABELS = {
+            "Dynamic 0.80–1.0 (Recommended)", "Fixed 1.0 (Stock)", "Fixed 0.8 (Lighter)"};
+
+    private static final String[] DENSITY_VALUES = {"0.4", "0.6", "1.0"};
+    private static final String[] DENSITY_LABELS = {"Low (0.4)", "Medium (0.6)", "High (1.0)"};
+
+    private final class ArgsConfig {
+        final List<String> lines = new ArrayList<>();
+
+        ArgsConfig() {
+            File argsFile = new File(mDataRoot, "args.txt");
+            if (argsFile.isFile()) {
+                readLines(argsFile);
+            } else {
+                try (InputStream in = getAssets().open("default_args.txt");
+                     BufferedReader reader = new BufferedReader(
+                             new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                    String line;
+                    while ((line = reader.readLine()) != null) lines.add(line);
+                } catch (IOException e) {
+                    Log.w(TAG, "reading default_args failed", e);
+                }
+            }
+        }
+
+        private void readLines(File file) {
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = reader.readLine()) != null) lines.add(line);
+            } catch (IOException e) {
+                Log.w(TAG, "reading args.txt failed", e);
+            }
+        }
+
+        String get(String key) {
+            String prefix = "--" + key + "=";
+            String found = null;
+            for (String raw : lines) {
+                String line = raw.trim();
+                if (line.startsWith(prefix)) found = line.substring(prefix.length()).trim();
+            }
+            return found;
+        }
+
+        void setOrRemove(String key, String value) {
+            String prefix = "--" + key + "=";
+            lines.removeIf(raw -> raw.trim().startsWith(prefix));
+            if (value != null) lines.add(prefix + value);
+        }
+
+        boolean save() {
+            if (mDataRoot == null) return false;
+            File argsFile = new File(mDataRoot, "args.txt");
+            File parent = argsFile.getParentFile();
+            if (parent != null && !parent.exists() && !parent.mkdirs()) return false;
+            StringBuilder out = new StringBuilder();
+            for (String line : lines) out.append(line).append('\n');
+            try (OutputStream stream = new FileOutputStream(argsFile, false)) {
+                stream.write(out.toString().getBytes(StandardCharsets.UTF_8));
+                return true;
+            } catch (IOException e) {
+                Log.e(TAG, "writing args.txt failed", e);
+                return false;
+            }
+        }
+    }
+
+    private void refreshGraphicsSummary() {
+        if (mGraphicsSummary == null || mDataRoot == null) return;
+        ArgsConfig cfg = new ArgsConfig();
+        String res = cfg.get("resolution");
+        String upscaler = readUpscalerChoice(cfg);
+        String fps = cfg.get("gta4_frame_limit");
+        String aa = cfg.get("gta4_native_anti_aliasing");
+        mGraphicsSummary.setText(join(
+                res != null ? res : "Default res",
+                formatUpscalerShort(upscaler),
+                fps != null ? ("0".equals(fps) ? "Unlocked" : fps + " FPS") : "Default FPS",
+                aa != null ? "AA: " + aa.toUpperCase(Locale.ROOT) : null));
+    }
+
+    private static String readUpscalerChoice(ArgsConfig cfg) {
+        String up = cfg.get("gta4_native_upscaler");
+        if (up == null) return "auto";
+        if ("native".equals(up) || "none".equals(up)) return "native";
+        if ("fsr1".equals(up)) {
+            return "balanced".equals(cfg.get("gta4_fsr1_quality"))
+                    ? "fsr1_balanced" : "fsr1_quality";
+        }
+        if ("fsr3".equals(up)) {
+            return "balanced".equals(cfg.get("gta4_temporal_upscaler_quality"))
+                    ? "fsr3_balanced" : "fsr3_quality";
+        }
+        return "auto";
+    }
+
+    private static String formatUpscalerShort(String choice) {
+        switch (choice) {
+            case "native": return "Native";
+            case "fsr1_quality": return "FSR1 Q";
+            case "fsr1_balanced": return "FSR1 B";
+            case "fsr3_quality": return "FSR3 Q";
+            case "fsr3_balanced": return "FSR3 B";
+            default: return "Default upscaler";
+        }
+    }
+
+    private void showGraphicsSettings() {
+        ArgsConfig cfg = new ArgsConfig();
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        card.setBackground(rounded(color(R.color.picker_card), dp(10)));
+
+        TextView title = text("Graphics & tuning settings", 18, R.color.picker_text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+        card.addView(text("Reads & saves files/args.txt. Applied on next Play.", 12,
+                R.color.picker_muted), matchWrap(dp(2)));
+
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+
+        TextView presetHeading = text("Quick presets", 15, R.color.picker_text);
+        presetHeading.setTypeface(Typeface.DEFAULT_BOLD);
+        panel.addView(presetHeading, matchWrap(dp(10)));
+        LinearLayout presets = new LinearLayout(this);
+        presets.setOrientation(LinearLayout.HORIZONTAL);
+        Button preset8s = button("8s Gen 4 · 900p", false);
+        Button preset720 = button("720p · FSR1", false);
+        Button presetDefault = button("Default", false);
+        LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, dp(40), 1f);
+        p2.leftMargin = dp(8);
+        LinearLayout.LayoutParams p3 = new LinearLayout.LayoutParams(0, dp(40), 0.8f);
+        p3.leftMargin = dp(8);
+        presets.addView(preset8s, p1);
+        presets.addView(preset720, p2);
+        presets.addView(presetDefault, p3);
+        panel.addView(presets, matchWrap(dp(6)));
+
+        android.widget.CheckBox zhMenu = styledCheck("中文菜单试验",
+                "仅替换本体的「游戏」「新游戏」和「开始」。使用原版游戏文件，下次启动生效。",
+                "true".equals(cfg.get("zh_menu_preview")));
+        try (InputStream pack = getAssets().open("Resources/zh_menu.bin")) {
+            panel.addView(zhMenu, matchWrap(dp(8)));
+        } catch (IOException absent) {
+            zhMenu.setChecked(false);
+        }
+
+        // Full Chinese pack: menus, subtitles, key-based translation. Uses the
+        // original USA RPF/XEX; the pack is a separate opt-in asset.
+        android.widget.CheckBox zhFull = styledCheck("中文全量（试验）",
+                "菜单与字幕全量汉化，按原汉化组译文与字形显示。使用原版游戏文件，下次启动生效。",
+                "true".equals(cfg.get("zh_full")));
+        try (InputStream pack = getAssets().open("Resources/zh_full.bin")) {
+            panel.addView(zhFull, matchWrap(dp(8)));
+        } catch (IOException absent) {
+            zhFull.setChecked(false);
+        }
+        zhMenu.setOnCheckedChangeListener((b, on) -> { if (on) zhFull.setChecked(false); });
+        zhFull.setOnCheckedChangeListener((b, on) -> { if (on) zhMenu.setChecked(false); });
+
+        String curRes = cfg.get("resolution");
+        RadioGroup resGroup = optionChoice(panel, "Resolution", RES_VALUES, RES_LABELS,
+                curRes != null ? curRes : "auto", 3000);
+        RadioGroup upscalerGroup = optionChoice(panel, "Upscaler", UPSCALER_VALUES,
+                UPSCALER_LABELS, readUpscalerChoice(cfg), 3100);
+        String curAa = cfg.get("gta4_native_anti_aliasing");
+        RadioGroup aaGroup = optionChoice(panel, "Anti-Aliasing", AA_VALUES, AA_LABELS,
+                curAa != null ? curAa : "auto", 3200);
+        String curFps = cfg.get("gta4_frame_limit");
+        RadioGroup fpsGroup = optionChoice(panel, "Frame Rate Limit", FPS_VALUES, FPS_LABELS,
+                curFps != null ? curFps : "auto", 3300);
+
+        String curDraw = "true".equals(cfg.get("gta4_dynamic_draw_distance"))
+                ? "dynamic" : ("0.8".equals(cfg.get("gta4_draw_distance_scale")) ? "0.8" : "1.0");
+        RadioGroup drawGroup = optionChoice(panel, "Draw Distance", DRAW_VALUES, DRAW_LABELS,
+                curDraw, 3400);
+        String curDensity = cfg.get("gta4_traffic_density_scale");
+        RadioGroup densityGroup = optionChoice(panel, "Traffic & Pedestrian Density",
+                DENSITY_VALUES, DENSITY_LABELS, curDensity != null ? curDensity : "0.4", 3500);
+
+        boolean osdOn = !"false".equals(cfg.get("osd"));
+        android.widget.CheckBox osdCheck = styledCheck("Show FPS / Power OSD",
+                "Top-right performance overlay during gameplay.", osdOn);
+        panel.addView(osdCheck, matchWrap(dp(10)));
+
+        boolean thermalOn = "true".equals(cfg.get("android_thermal_guard"))
+                || "true".equals(cfg.get("android_perf_hint"));
+        android.widget.CheckBox thermalCheck = styledCheck("Perf Hint & Thermal Guard",
+                "Enables ADPF performance hints and automatic thermal throttling protection.",
+                thermalOn);
+        panel.addView(thermalCheck, matchWrap(dp(4)));
+
+        boolean verboseLog = "info".equals(cfg.get("log_level"));
+        android.widget.CheckBox verboseCheck = styledCheck("Verbose info logging",
+                "Detailed diagnostic logs in logcat (uncheck for lower overhead during play).",
+                verboseLog);
+        panel.addView(verboseCheck, matchWrap(dp(4)));
+
+        // Only the 8s preset tunes audio. Switching presets before Save must
+        // discard that change and keep any manually configured queue depth.
+        String originalAudioQueue = cfg.get("audio_maxqframes");
+        preset8s.setOnClickListener(v -> {
+            cfg.setOrRemove("audio_maxqframes", "128");
+            selectOption(resGroup, RES_VALUES, "900p", 3000);
+            selectOption(upscalerGroup, UPSCALER_VALUES, "native", 3100);
+            selectOption(aaGroup, AA_VALUES, "off", 3200);
+            selectOption(fpsGroup, FPS_VALUES, "30", 3300);
+            selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
+            selectOption(densityGroup, DENSITY_VALUES, "0.6", 3500);
+            osdCheck.setChecked(true);
+            thermalCheck.setChecked(true);
+            verboseCheck.setChecked(false);
+        });
+        preset720.setOnClickListener(v -> {
+            cfg.setOrRemove("audio_maxqframes", originalAudioQueue);
+            selectOption(resGroup, RES_VALUES, "720p", 3000);
+            selectOption(upscalerGroup, UPSCALER_VALUES, "fsr1_quality", 3100);
+            selectOption(aaGroup, AA_VALUES, "off", 3200);
+            selectOption(fpsGroup, FPS_VALUES, "30", 3300);
+            selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
+            selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            osdCheck.setChecked(true);
+            thermalCheck.setChecked(true);
+            verboseCheck.setChecked(false);
+        });
+        presetDefault.setOnClickListener(v -> {
+            cfg.setOrRemove("audio_maxqframes", originalAudioQueue);
+            selectOption(resGroup, RES_VALUES, "auto", 3000);
+            selectOption(upscalerGroup, UPSCALER_VALUES, "auto", 3100);
+            selectOption(aaGroup, AA_VALUES, "auto", 3200);
+            selectOption(fpsGroup, FPS_VALUES, "auto", 3300);
+            selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
+            selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            osdCheck.setChecked(true);
+            thermalCheck.setChecked(false);
+            verboseCheck.setChecked(false);
+        });
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(panel);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        Button cancel = button("Cancel", false);
+        Button save = button("Save", true);
+        LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(dp(120), dp(44));
+        LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(120), dp(44));
+        saveParams.leftMargin = dp(10);
+        buttons.addView(cancel, cancelParams);
+        buttons.addView(save, saveParams);
+        card.addView(buttons, matchWrap(dp(12)));
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        save.setOnClickListener(v -> {
+            String resVal = checkedChoice(resGroup, RES_VALUES, 3000);
+            if (!cfg.lines.contains(LibertyActivity.LAUNCHER_SETTINGS_MARKER))
+                cfg.lines.add(LibertyActivity.LAUNCHER_SETTINGS_MARKER);
+            cfg.setOrRemove("resolution", "auto".equals(resVal) ? null : resVal);
+
+            String upVal = checkedChoice(upscalerGroup, UPSCALER_VALUES, 3100);
+            if ("auto".equals(upVal)) {
+                cfg.setOrRemove("gta4_native_upscaler", null);
+                cfg.setOrRemove("gta4_fsr1_quality", null);
+                cfg.setOrRemove("gta4_temporal_upscaler_quality", null);
+            } else if ("native".equals(upVal)) {
+                cfg.setOrRemove("gta4_native_upscaler", "native");
+                cfg.setOrRemove("gta4_fsr1_quality", null);
+                cfg.setOrRemove("gta4_temporal_upscaler_quality", null);
+            } else if (upVal.startsWith("fsr1_")) {
+                cfg.setOrRemove("gta4_native_upscaler", "fsr1");
+                cfg.setOrRemove("gta4_fsr1_quality", upVal.substring("fsr1_".length()));
+                cfg.setOrRemove("gta4_temporal_upscaler_quality", null);
+            } else if (upVal.startsWith("fsr3_")) {
+                cfg.setOrRemove("gta4_native_upscaler", "fsr3");
+                cfg.setOrRemove("gta4_temporal_upscaler_quality", upVal.substring("fsr3_".length()));
+                cfg.setOrRemove("gta4_fsr1_quality", null);
+            }
+
+            String aaVal = checkedChoice(aaGroup, AA_VALUES, 3200);
+            if ("auto".equals(aaVal)) {
+                cfg.setOrRemove("gta4_native_anti_aliasing", null);
+                cfg.setOrRemove("gta4_native_anti_aliasing_unified", null);
+            } else {
+                cfg.setOrRemove("gta4_native_anti_aliasing", aaVal);
+                cfg.setOrRemove("gta4_native_anti_aliasing_unified", "true");
+            }
+
+            String fpsVal = checkedChoice(fpsGroup, FPS_VALUES, 3300);
+            if ("auto".equals(fpsVal)) {
+                cfg.setOrRemove("gta4_frame_limit", null);
+                cfg.setOrRemove("gta4_present_mode", null);
+            } else {
+                cfg.setOrRemove("gta4_frame_limit", fpsVal);
+                cfg.setOrRemove("gta4_present_mode", "0".equals(fpsVal) ? "immediate" : "vsync");
+            }
+
+            String drawVal = checkedChoice(drawGroup, DRAW_VALUES, 3400);
+            if ("dynamic".equals(drawVal)) {
+                cfg.setOrRemove("gta4_dynamic_draw_distance", "true");
+                cfg.setOrRemove("gta4_dynamic_draw_distance_min", "0.80");
+                cfg.setOrRemove("gta4_draw_distance_scale", null);
+            } else {
+                cfg.setOrRemove("gta4_dynamic_draw_distance", "false");
+                cfg.setOrRemove("gta4_dynamic_draw_distance_min", null);
+                cfg.setOrRemove("gta4_draw_distance_scale", drawVal);
+            }
+
+            String densVal = checkedChoice(densityGroup, DENSITY_VALUES, 3500);
+            cfg.setOrRemove("gta4_traffic_density_scale", densVal);
+            cfg.setOrRemove("gta4_parked_car_density_scale", densVal);
+            cfg.setOrRemove("gta4_ped_density_scale", densVal);
+            cfg.setOrRemove("gta4_scenario_ped_density_scale", densVal);
+
+            cfg.setOrRemove("osd", osdCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("zh_menu_preview", zhMenu.isChecked() ? "true" : null);
+            cfg.setOrRemove("zh_full", zhFull.isChecked() ? "true" : null);
+            boolean thermal = thermalCheck.isChecked();
+            cfg.setOrRemove("android_perf_hint", thermal ? "true" : "false");
+            cfg.setOrRemove("android_thermal_guard", thermal ? "true" : "false");
+            if (thermal) cfg.setOrRemove("android_perf_hint_target_ms", "30.0");
+
+            boolean verbose = verboseCheck.isChecked();
+            cfg.setOrRemove("log_level", verbose ? "info" : "warn");
+            cfg.setOrRemove("diagnostics", "true");
+            cfg.setOrRemove("diagnostics_categories",
+                    verbose ? "logging,native-profiler" : "native-profiler");
+
+            // Keep performance_test's thermal flag synchronized so play() does not override args.txt.
+            perfTestPreferences().edit().remove(PERF_THERMAL_GUARD).apply();
+
+            if (cfg.save()) {
+                refreshGraphicsSummary();
+                toast("Graphics settings saved to args.txt.");
+            } else {
+                toast("Failed to save args.txt.");
+            }
+            dialog.dismiss();
+        });
+
+        dialog.setContentView(card);
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            window.setLayout(Math.min(dp(600), (int) (metrics.widthPixels * 0.92f)),
+                    (int) (metrics.heightPixels * 0.92f));
+        }
+        dialog.show();
+        save.requestFocus();
+    }
+
+    private RadioGroup optionChoice(LinearLayout panel, String title, String[] values,
+                                    String[] labels, String current, int idBase) {
+        TextView heading = text(title, 15, R.color.picker_text);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        panel.addView(heading, matchWrap(dp(12)));
+        RadioGroup group = new RadioGroup(this);
+        for (int i = 0; i < values.length; ++i) {
+            RadioButton choice = new RadioButton(this);
+            choice.setId(idBase + i);
+            choice.setText(labels[i]);
+            choice.setTextColor(color(R.color.picker_text));
+            choice.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            choice.setPadding(dp(6), dp(5), dp(6), dp(5));
+            choice.setBackground(focusBackground(Color.TRANSPARENT));
+            choice.setFocusable(true);
+            group.addView(choice);
+        }
+        selectOption(group, values, current, idBase);
+        panel.addView(group, matchWrap(dp(2)));
+        return group;
+    }
+
+    private static void selectOption(RadioGroup group, String[] values, String target, int idBase) {
+        int match = 0;
+        for (int i = 0; i < values.length; ++i) {
+            if (values[i].equals(target)) {
+                match = i;
+                break;
+            }
+        }
+        group.check(idBase + match);
+    }
+
+    private static String checkedChoice(RadioGroup group, String[] values, int idBase) {
+        int index = group.getCheckedRadioButtonId() - idBase;
+        return index >= 0 && index < values.length ? values[index] : values[0];
+    }
+
     // ------------------------------------------------------------------- play
 
     // Experimental speed settings, kept by the launcher and passed to the game
@@ -1214,15 +1648,30 @@ public class LauncherActivity extends Activity {
             mMain.post(() -> {
                 setBusy(false, null);
                 Intent intent = new Intent(this, LibertyActivity.class);
+                // One-shot overrides for device tests. Do not persist the ADB override.
+                if (getIntent().getBooleanExtra("play", false)
+                        && getIntent().getBooleanExtra(LibertyActivity.EXTRA_ZH_MENU, false)) {
+                    intent.putExtra(LibertyActivity.EXTRA_ZH_MENU, true);
+                    getIntent().removeExtra(LibertyActivity.EXTRA_ZH_MENU);
+                }
+                if (getIntent().getBooleanExtra("play", false)
+                        && getIntent().getBooleanExtra(LibertyActivity.EXTRA_ZH_FULL, false)) {
+                    intent.putExtra(LibertyActivity.EXTRA_ZH_FULL, true);
+                    getIntent().removeExtra(LibertyActivity.EXTRA_ZH_FULL);
+                }
                 if (debugLog) intent.putExtra(LibertyActivity.EXTRA_DEBUG_LOG, true);
                 android.content.SharedPreferences perf = perfTestPreferences();
                 intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, perf.getBoolean(PERF_SHADOWS_OFF, false));
                 intent.putExtra(LibertyActivity.EXTRA_HALF_DRAW_DISTANCE,
                         perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
-                intent.putExtra(LibertyActivity.EXTRA_GPU_TURBO, perf.getBoolean(PERF_GPU_TURBO, false));
+                if (perf.contains(PERF_GPU_TURBO)) {
+                    intent.putExtra(LibertyActivity.EXTRA_GPU_TURBO, perf.getBoolean(PERF_GPU_TURBO, false));
+                }
                 intent.putExtra(LibertyActivity.EXTRA_SUSTAINED, perf.getBoolean(PERF_SUSTAINED, false));
-                intent.putExtra(LibertyActivity.EXTRA_THERMAL_GUARD,
-                        perf.getBoolean(PERF_THERMAL_GUARD, false));
+                if (perf.contains(PERF_THERMAL_GUARD)) {
+                    intent.putExtra(LibertyActivity.EXTRA_THERMAL_GUARD,
+                            perf.getBoolean(PERF_THERMAL_GUARD, false));
+                }
                 intent.putExtra(LibertyActivity.EXTRA_SAFE_MODE, perf.getBoolean(PERF_SAFE_MODE, false));
                 intent.putExtra(LibertyActivity.EXTRA_WATER_REFLECTION_INTERVAL,
                         perf.getInt(PERF_WATER_REFLECTIONS, 1));

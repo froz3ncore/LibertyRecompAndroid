@@ -10,5 +10,12 @@
     vkEnumerateInstanceVersion;
     vkEnumerateInstanceExtensionProperties;
     vkEnumerateInstanceLayerProperties;
+    vkCreateBuffer;
+    vkEnumerateDeviceExtensionProperties;
+    vkGetPhysicalDeviceFeatures;
+    vkGetPhysicalDeviceFeatures2;
+    vkGetPhysicalDeviceMemoryProperties;
+    vkGetPhysicalDeviceProperties;
+    vkGetPhysicalDeviceProperties2;
   local: *;
 };

@@ -12,6 +12,9 @@ bool Gta4NativeGraphicsSystem::EnsureTemporalAssets() {
 #if REX_PLATFORM_MAC
   const auto path = executable_folder.parent_path() / "Resources" / "shaders" /
                     "vulkan-temporal.bin";
+#elif REX_PLATFORM_ANDROID
+  const auto path = rex::filesystem::GetResourcesFolder() / "shaders" /
+                    "vulkan-temporal.bin";
 #else
   const auto path = executable_folder / "shaders" / "vulkan-temporal.bin";
 #endif
@@ -249,7 +252,10 @@ void Gta4NativeGraphicsSystem::ClassifyTemporalDraw(const NativeCommand& command
           temporal_previous_inverse_, instance->view_inverse)) temporal_metadata_.flags |= kTemporalCameraCut;
       temporal_metadata_.projection = instance->projection;
       temporal_metadata_.view_inverse = instance->view_inverse;
-      temporal_metadata_.view = instance->view;
+      // Preserve scene->view (the stable primary viewport, e.g. 0xDD62E6A0) rather
+      // than instance->view (per-frame queued copy address) so GeometryHistory
+      // maintains continuous frame-to-frame previous pose matching.
+      if (!temporal_metadata_.view) temporal_metadata_.view = instance->view;
       temporal_metadata_.near_plane = projection->near_plane;
       temporal_metadata_.far_plane = projection->far_plane;
       temporal_metadata_.field_of_view = projection->field_of_view;
@@ -261,30 +267,79 @@ void Gta4NativeGraphicsSystem::ClassifyTemporalDraw(const NativeCommand& command
           !temporal_history_valid_ || bool(temporal_metadata_.flags & kTemporalCameraCut));
     }
   }
+  const auto matrices_near = [](const std::array<float, 16>& a, const std::array<float, 16>& b) {
+    for (size_t i = 0; i < a.size(); ++i)
+      if (std::abs(a[i] - b[i]) > 0.0001f * std::max({1.0f, std::abs(a[i]), std::abs(b[i])}))
+        return false;
+    return true;
+  };
   const bool camera_matches = temporal_camera_adopted_ && (flags & kTemporalExecutionCamera) &&
-      instance->projection == temporal_metadata_.projection &&
-      instance->view_inverse == temporal_metadata_.view_inverse;
+      matrices_near(instance->projection, temporal_metadata_.projection) &&
+      matrices_near(instance->view_inverse, temporal_metadata_.view_inverse);
   const bool composite = current && (flags & kTemporalFinalCompositeExecution) &&
       instance->time_ns == temporal_composite_scope_;
   const auto policy = gta4_metal::temporal::ClassifySceneDraw(true, false, composite, primary,
       bool(flags & kTemporalSceneGeometry), bool(flags & kTemporalScreenSpace), camera_matches,
       command.lighting);
   const auto& fixed = command.fixed_function_state;
+  const bool drop_inert_blending = REXCVAR_GET(gta4_native_drop_inert_blending);
   bool blending = false;
-  for (uint32_t i = 0; i < kRenderTargetCount; ++i)
-    if ((target.color_attachment_mask & (1u << i)) && IsNativeBlendControlEnabled(fixed.blend_controls[i]))
-      blending = true;
-  target.temporal_motion = policy.world && fixed.depth_enable && fixed.depth_write_enable && !blending;
-  target.temporal_reactive = (policy.world || policy.effect) && !target.temporal_motion && target.color_write_mask;
-  target.temporal_jitter = policy.world && camera_matches && (temporal_metadata_.flags & kTemporalJitterApplied);
+  for (uint32_t i = 0; i < kRenderTargetCount; ++i) {
+    if (!(target.color_attachment_mask & (1u << i)) ||
+        !IsNativeBlendControlEnabled(fixed.blend_controls[i])) {
+      continue;
+    }
+    if (drop_inert_blending &&
+        IsNativeBlendEffectivelyDisabled(
+            fixed.blend_controls[i],
+            NativeColorWriteMaskForTarget(target.color_write_mask, i))) {
+      continue;
+    }
+    blending = true;
+  }
+  const bool depth_tested_or_writing = fixed.depth_enable || fixed.depth_write_enable;
+  target.temporal_motion =
+      policy.world && camera_matches && fixed.depth_enable && fixed.depth_write_enable && !blending;
+  // Sky/cloud/horizon layers and (for FSR3) non-primary/camera-variant forward
+  // depth passes keep scene depth or blend reactive weights without aborting
+  // the whole frame's temporal reconstruction.
+  const bool world_or_sky_layer =
+      policy.world || (policy.motion_relevant && fixed.depth_enable && !fixed.depth_write_enable);
+  const bool reactive_fsr3_layer =
+      temporal_provider_ == TemporalUpscalerProvider::kFsr3 && policy.motion_relevant &&
+      depth_tested_or_writing &&
+      !gta4_metal::temporal::IsScreenExecution(bool(flags & kTemporalScreenSpace), command.lighting);
+  target.temporal_reactive = (world_or_sky_layer || reactive_fsr3_layer || policy.effect) &&
+      !target.temporal_motion && target.color_write_mask &&
+      (depth_tested_or_writing || policy.effect);
+  target.temporal_jitter = policy.world && camera_matches && depth_tested_or_writing &&
+      (temporal_metadata_.flags & kTemporalJitterApplied);
   target.temporal_shader = target.temporal_motion || target.temporal_reactive || target.temporal_jitter ||
       command.temporal_composite_mode != 0;
-  const bool preserves = target.temporal_reactive && !fixed.depth_write_enable &&
-      (blending || (command.pipeline_state->pixel_shader_resource &&
-       IsFusionSkyShader(command.pipeline_state->pixel_shader_resource->hash)));
+  // Unclassified non-depth quads (e.g. deferred pre-passes or copies), depth-
+  // preserving reactive draws, and FSR3 reactive passes preserve valid scene
+  // reconstruction instead of forcing SpatialFallback.
+  const bool preserves =
+      (!depth_tested_or_writing && !policy.effect) ||
+      (target.temporal_reactive && !fixed.depth_write_enable) ||
+      (temporal_provider_ == TemporalUpscalerProvider::kFsr3 && target.temporal_reactive);
+  const bool jitter_expected = (temporal_metadata_.flags & kTemporalJitterApplied) != 0;
   if (policy.motion_relevant && (target.color_write_mask || fixed.depth_write_enable) &&
-      ((!target.temporal_motion && !preserves) || (target.temporal_motion && !target.temporal_jitter)))
+      ((!target.temporal_motion && !preserves) ||
+       (jitter_expected && target.temporal_motion && !target.temporal_jitter))) {
     temporal_motion_complete_ = false;
+    static std::atomic<uint32_t> incomplete_logs{0};
+    if (temporal_metadata_.sequence >= 900 &&
+        incomplete_logs.fetch_add(1, std::memory_order_relaxed) < 10) {
+      REXLOG_WARN(
+          "gta4-native-temporal: incomplete(classify) frame={} cam_match={} flags={:X} "
+          "rt_mask={:X} blend={} depth_en={} depth_wr={} motion={} preserves={} jitter={} ps={:016X}",
+          temporal_metadata_.sequence, camera_matches, flags, target.color_attachment_mask,
+          blending, fixed.depth_enable, fixed.depth_write_enable, target.temporal_motion, preserves,
+          target.temporal_jitter,
+          command.pipeline_state->pixel_shader_resource ? command.pipeline_state->pixel_shader_resource->hash : 0);
+    }
+  }
 }
 
 bool Gta4NativeGraphicsSystem::BindTemporalDraw(VkCommandBuffer cb, const NativeCommand& command,
@@ -346,8 +401,9 @@ bool Gta4NativeGraphicsSystem::BindTemporalDraw(VkCommandBuffer cb, const Native
     NativeSharedConstants constants{};
     std::memcpy(&constants, shared.mapping, sizeof(constants));
     temporal_half_pixel_ = {constants.half_pixel_offset_x, constants.half_pixel_offset_y};
-    if (constants.modern_effects.depth_range[0] != 0.0f || constants.modern_effects.depth_range[1] != 1.0f)
+    if (constants.modern_effects.depth_range[0] != 0.0f || constants.modern_effects.depth_range[1] != 1.0f) {
       temporal_motion_complete_ = false;
+    }
     temporal_depth_source_ = target.depth_surface;
     ++temporal_world_draws_;
   }
@@ -430,6 +486,28 @@ bool Gta4NativeGraphicsSystem::ResolveTemporalScene(VkCommandBuffer cb, const Na
   }
   native_draw_state_cache_.Reset();
   if (!encoded && !temporal_scene_.SpatialFallback(cb, color)) return false;
+  static std::atomic<uint32_t> temporal_ok_logs{0};
+  static std::atomic<uint32_t> resolve_count{0}, ok_count{0}, hist_ok_count{0}, fallback_world_count{0};
+  resolve_count.fetch_add(1, std::memory_order_relaxed);
+  if (encoded) {
+    ok_count.fetch_add(1, std::memory_order_relaxed);
+    if (temporal_history_draws_ > 0) hist_ok_count.fetch_add(1, std::memory_order_relaxed);
+    if ((temporal_history_draws_ > 0 && temporal_ok_logs.fetch_add(1, std::memory_order_relaxed) < 5) ||
+        (resolve_count.load(std::memory_order_relaxed) % 180 == 0)) {
+      REXLOG_INFO("gta4-native-temporal: encode ok seq={} world={} hist={} dt={:.2f} total={} ok={} hist_ok={} fb={}",
+          temporal_metadata_.sequence, temporal_world_draws_, temporal_history_draws_, delta_ms,
+          resolve_count.load(std::memory_order_relaxed), ok_count.load(std::memory_order_relaxed),
+          hist_ok_count.load(std::memory_order_relaxed), fallback_world_count.load(std::memory_order_relaxed));
+    }
+  } else if (temporal_world_draws_ > 0) {
+    fallback_world_count.fetch_add(1, std::memory_order_relaxed);
+    static std::atomic<uint32_t> fallback_logs{0};
+    if (fallback_logs.fetch_add(1, std::memory_order_relaxed) < 5) {
+      REXLOG_WARN("gta4-native-temporal: fallback encoded=false complete={} world={} depth={} cam={} dt={:.2f} err='{}' scene_err='{}'",
+          temporal_motion_complete_, temporal_world_draws_, temporal_depth_source_ != nullptr,
+          temporal_camera_adopted_, delta_ms, fsr_upscaler_.last_error(), temporal_scene_.error());
+    }
+  }
   temporal_resolved_ = encoded;
   // A spatial frame is a valid composite input but cannot seed vendor history.
   // Prevent another composite from dispatching again into the same scene.

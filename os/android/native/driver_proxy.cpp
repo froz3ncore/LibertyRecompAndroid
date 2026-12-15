@@ -311,6 +311,11 @@ bool Probe(std::string& devices, std::string& error) {
   g_destroy(instance, nullptr);
   return valid;
 }
+template <typename Fn>
+Fn LoaderSymbol(const char* name) {
+  if (!g_ready.load(std::memory_order_acquire) || !g_loader) return nullptr;
+  return reinterpret_cast<Fn>(dlsym(g_loader, name));
+}
 } // namespace
 
 EXPORT jint JNICALL JNI_OnLoad(JavaVM*, void*) { return JNI_VERSION_1_6; }
@@ -507,4 +512,53 @@ EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateInstanceLayerProperties(uint32_
   if (!g_ready.load(std::memory_order_acquire)) return VK_ERROR_INITIALIZATION_FAILED;
   const auto fn = Get<PFN_vkEnumerateInstanceLayerProperties>(VK_NULL_HANDLE, "vkEnumerateInstanceLayerProperties");
   return fn ? fn(count, properties) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkCreateBuffer(
+    VkDevice device, const VkBufferCreateInfo* create_info,
+    const VkAllocationCallbacks* allocator, VkBuffer* buffer) {
+  const auto fn = LoaderSymbol<PFN_vkCreateBuffer>("vkCreateBuffer");
+  return fn ? fn(device, create_info, allocator, buffer) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+EXPORT VKAPI_ATTR VkResult VKAPI_CALL vkEnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physical_device, const char* layer_name,
+    uint32_t* count, VkExtensionProperties* properties) {
+  const auto fn = LoaderSymbol<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+  return fn ? fn(physical_device, layer_name, count, properties) : VK_ERROR_INITIALIZATION_FAILED;
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures(
+    VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures* features) {
+  if (const auto fn = LoaderSymbol<PFN_vkGetPhysicalDeviceFeatures>("vkGetPhysicalDeviceFeatures")) {
+    fn(physical_device, features);
+  }
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
+    VkPhysicalDevice physical_device, VkPhysicalDeviceFeatures2* features) {
+  if (const auto fn = LoaderSymbol<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")) {
+    fn(physical_device, features);
+  }
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceMemoryProperties(
+    VkPhysicalDevice physical_device, VkPhysicalDeviceMemoryProperties* properties) {
+  if (const auto fn = LoaderSymbol<PFN_vkGetPhysicalDeviceMemoryProperties>("vkGetPhysicalDeviceMemoryProperties")) {
+    fn(physical_device, properties);
+  }
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties(
+    VkPhysicalDevice physical_device, VkPhysicalDeviceProperties* properties) {
+  if (const auto fn = LoaderSymbol<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties")) {
+    fn(physical_device, properties);
+  }
+}
+
+EXPORT VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
+    VkPhysicalDevice physical_device, VkPhysicalDeviceProperties2* properties) {
+  if (const auto fn = LoaderSymbol<PFN_vkGetPhysicalDeviceProperties2>("vkGetPhysicalDeviceProperties2")) {
+    fn(physical_device, properties);
+  }
 }

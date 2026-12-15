@@ -376,7 +376,7 @@ def main() -> int:
                 command += ["-Fo",str(output),str(source)]
             else:
                 command=[args.glslang,"-V","--target-env","vulkan1.0","-S","frag",
-                         "--source-entrypoint","main","-e","shaderMain","-g0","-Os"]
+                         "--source-entrypoint","main","-e","shaderMain","-g0"]
                 command += ["-D"+value for value in defines]
                 command += ["-o",str(output),str(source)]
             result=subprocess.run(command,env=environment,text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)

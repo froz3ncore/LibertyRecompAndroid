@@ -13,6 +13,8 @@
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
 #include <rex/input/absolute_pointer.h>
+#include <rex/graphics/gta4_native/zh_menu.h>
+#include <rex/graphics/gta4_native/zh_full.h>
 #include <rex/runtime.h>
 #include "gta4_init.h"
 #include "input/context_touch_context.h"
@@ -690,7 +692,18 @@ extern "C" void sub_821F6680(PPCContext& ctx, uint8_t* base) {
 }
 extern "C" void sub_821F5788(PPCContext& ctx, uint8_t* base) {
   const gta4::aspect::NoFontTransform baked;
+  const auto previous = gta4::zh_menu::batch_start;
+  const auto previous_full = gta4::zh_full::batch_start;
+  const uint32_t size = ctx.r4.u32 - ctx.r3.u32;
+  gta4::zh_full::batch_start =
+      gta4::zh_full::Data::Load() && size <= 4096 &&
+      gta4::aspect::Span(base, ctx.r3.u32, size) ? ctx.r3.u32 : 0;
+  gta4::zh_menu::batch_start = !gta4::zh_full::batch_start &&
+      gta4::zh_menu::Load() && size <= 512 &&
+      gta4::aspect::Span(base, ctx.r3.u32, size) ? ctx.r3.u32 : 0;
   __imp__sub_821F5788(ctx, base);
+  gta4::zh_menu::batch_start = previous;
+  gta4::zh_full::batch_start = previous_full;
 }
 extern "C" void sub_821C4B90(PPCContext& ctx, uint8_t* base) {
   using namespace gta4::aspect;

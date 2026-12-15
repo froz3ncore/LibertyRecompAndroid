@@ -1,8 +1,8 @@
 #!/bin/bash
 # Configure (once), build and stage the native side for the APK:
 #   jniLibs/arm64-v8a  libmain.so, librexruntime*.so, librexgpu-*.so,
-#                      libSDL3*.so, libc++_shared.so
-#   assets/Resources   fonts, button prompts and the RPF key
+#                      libamd_fidelityfx_vk*.so, libSDL3*.so, libc++_shared.so
+#   assets/Resources   fonts, button prompts, the RPF key and temporal shaders
 #
 # usage: build_native.sh [jobs]      (default: number of CPUs - 2)
 set -euo pipefail
@@ -18,7 +18,18 @@ python "$APP_DIR/scripts/materialize_symlinks.py"
 # inline LSE atomics instead of outline-atomic calls, and native ELF TLS
 # (API 29+) instead of emulated TLS. Both are hot in the guest thread.
 CPU_FLAGS="-march=armv8.2-a -fno-emulated-tls"
-if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD_DIR/CMakeCache.txt"; then
+if [ ! -f "$BUILD_DIR/build.ninja" ] ||
+   ! grep -q -- "-fno-emulated-tls" "$BUILD_DIR/CMakeCache.txt" ||
+   ! grep -q "REXGLUE_ENABLE_FIDELITYFX:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" ||
+   [ -n "${FIDELITYFX_SOURCE_DIR:-}" ]; then
+  HOST_ARGS=()
+  if ZSTD_DLL="$(command -v libzstd.dll || command -v zstd.dll)"; then
+    HOST_ARGS+=("-DGTA4_TEMPORAL_ZSTD_LIBRARY=$(cygpath -m "$ZSTD_DLL")")
+  fi
+  # Offline builds may use a local checkout of the pinned SDK.
+  if [ -n "${FIDELITYFX_SOURCE_DIR:-}" ]; then
+    HOST_ARGS+=("-DFETCHCONTENT_SOURCE_DIR_FIDELITYFX=$(cygpath -am "$FIDELITYFX_SOURCE_DIR")")
+  fi
   echo "== configuring $BUILD_TYPE in $BUILD_DIR"
   cmake -S "$REPO" -B "$BUILD_DIR" -G Ninja \
     -DCMAKE_C_FLAGS="$CPU_FLAGS" \
@@ -30,12 +41,15 @@ if [ ! -f "$BUILD_DIR/build.ninja" ] || ! grep -q -- "-fno-emulated-tls" "$BUILD
     -DANDROID_STL=c++_shared \
     -DLIBERTY_RECOMP_TARGET_PLATFORM=android \
     -DLIBERTY_RECOMP_ANDROID_RUNTIME_ASSETS=ON \
+    -DREXGLUE_ENABLE_FIDELITYFX=ON \
     -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
     -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
     -DREXGLUE_ENABLE_TRACY=OFF \
+    -DGTA4_NATIVE_DXC="$(cygpath -m "$REPO/out/host-tools/dxc/bin/x64/dxc.exe")" \
     -DGTA4_NATIVE_SPIRV_VAL="$(cygpath -m "$ANDROID_NDK/shader-tools/windows-x86_64/spirv-val.exe")" \
     -DGTA4_NATIVE_GLSLANG_VALIDATOR="$(cygpath -m "$REPO/out/host-tools/glslang/bin/glslangValidator.exe")" \
-    -DGTA4_NATIVE_DXC_LIBRARY_PATH="$(cygpath -m "$REPO/out/host-tools/dxc/bin/x64")"
+    -DGTA4_NATIVE_DXC_LIBRARY_PATH="$(cygpath -m "$REPO/out/host-tools/dxc/bin/x64")" \
+    "${HOST_ARGS[@]}"
 fi
 
 # Calls between unhooked recompiled functions bypass the weak sub_X aliases so
@@ -51,17 +65,27 @@ else
   python "$(cygpath -m "$DIRECT_CALLS")" undo
 fi
 echo "== building with $JOBS jobs"
-# Every behaviour-changing cvar must be in the hack registry (safe mode).
-python "$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py" || { echo "!! hack registry check failed"; exit 1; }
+# Some upstream snapshots do not ship the safe-mode registry checker.
+REGISTRY_CHECK="$REPO/glue/rexglue-sdk-main/gta4-recomp/tools/check_hack_registry.py"
+if [ -f "$REGISTRY_CHECK" ]; then
+  python "$REGISTRY_CHECK" || { echo "!! hack registry check failed"; exit 1; }
+else
+  echo "== skipping hack registry check (check_hack_registry.py not provided)"
+fi
 cmake --build "$BUILD_DIR" --target LibertyRecomp -- -j"$JOBS" || { echo "!! native build failed"; exit 1; }
+
+TEMPORAL_BIN="$BUILD_DIR/glue/rexglue-sdk/src/graphics/generated/gta4_native/temporal/vulkan-temporal.bin"
+[ -s "$TEMPORAL_BIN" ] || { echo "!! missing temporal shaders: $TEMPORAL_BIN"; exit 1; }
+FFX_LIBS=("$REX_OUT_DIR"/libamd_fidelityfx_vk*.so)
+[ -s "${FFX_LIBS[0]}" ] || { echo "!! missing FidelityFX Vulkan library in $REX_OUT_DIR"; exit 1; }
 
 echo "== staging libraries"
 mkdir -p "$JNILIBS"
 # Only the engine's libraries; the driver proxy's come from build_driver_proxy.sh.
-rm -f "$JNILIBS"/libmain.so "$JNILIBS"/libliberty_install.so "$JNILIBS"/librexruntime.so "$JNILIBS"/librexgpu-*.so       "$JNILIBS"/libSDL3.so "$JNILIBS"/libc++_shared.so
+rm -f "$JNILIBS"/libmain.so "$JNILIBS"/libliberty_install.so "$JNILIBS"/librexruntime.so "$JNILIBS"/librexgpu-*.so "$JNILIBS"/libamd_fidelityfx_vk*.so "$JNILIBS"/libSDL3.so "$JNILIBS"/libc++_shared.so
 for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so \
           "$BUILD_DIR"/glue/gta4-recomp/libliberty_install.so "$REX_OUT_DIR"/librexruntime.so \
-          "$REX_OUT_DIR"/librexgpu-*.so "$REX_OUT_DIR"/libSDL3.so; do
+          "$REX_OUT_DIR"/librexgpu-*.so "${FFX_LIBS[@]}" "$REX_OUT_DIR"/libSDL3.so; do
   [ -f "$so" ] || continue
   # Packaged unstripped by default so ndk-stack and simpleperf can resolve
   # frames. STRIP=1 makes a smaller APK.
@@ -80,8 +104,10 @@ NM_OUT="$(mktemp)"
 python "$(cygpath -m "$DIRECT_CALLS")" check "$(cygpath -m "$NM_OUT")" || {
   echo "!! run: direct_calls.py hooks <llvm-nm libmain.so> && direct_calls.py apply, then rebuild"; exit 1; }
 rm -f "$NM_OUT"
-"$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E ' SDL_main$' >/dev/null || {
-  echo "!! SDL_main is not exported from libmain.so"; exit 1; }
+for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf; do
+  "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E " $symbol$" >/dev/null || {
+    echo "!! $symbol is not exported from libmain.so"; exit 1; }
+done
 # Every DT_NEEDED entry must be either staged here or a system library.
 for so in "$JNILIBS"/*.so; do
   for need in $("$NDK_BIN/llvm-readelf" -d "$so" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
@@ -100,5 +126,15 @@ mkdir -p "$RES/button_prompts"
 cp -r "$REPO/LibertyRecompLib/font_atlases" "$RES/"
 cp -r "$REPO/LibertyRecompLib/private/button_prompts/." "$RES/button_prompts/"
 [ -f "$REPO/LibertyRecompLib/aes_key.bin" ] && cp "$REPO/LibertyRecompLib/aes_key.bin" "$RES/"
+mkdir -p "$RES/shaders"
+cp "$TEMPORAL_BIN" "$RES/shaders/"
+if [ -f "$REPO/out/zh_menu.bin" ]; then
+  cp "$REPO/out/zh_menu.bin" "$RES/zh_menu.bin"
+fi
+# Full Chinese pack (opt-in). Generated by tools/android/pack_zh_full.py from
+# the local translator assets; absent pack simply leaves the feature off.
+if [ -f "$REPO/out/zh_full/zh_data.bin" ]; then
+  cp "$REPO/out/zh_full/zh_data.bin" "$RES/zh_full.bin"
+fi
 du -sh "$RES"
 echo "== done"

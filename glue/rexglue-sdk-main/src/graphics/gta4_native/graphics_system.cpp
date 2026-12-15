@@ -37412,6 +37412,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
             (effective_frame_slots == 1 &&
              !CompleteSecondaryNativeFrameSlot(&native_profile_completion_processing_ticks,
                                                 &native_profile_wait_ticks))) {
+          REXLOG_ERROR("gta4-native: publish fail at CompleteActiveNativeFrameSlot frame={}", submitted_frame);
           return false;
         }
         DiscardStagedNativeFlightResources();
@@ -37467,6 +37468,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         ReleaseUnusedTextureImages(resource_frame, present_source);
         finish_housekeeping_stage(performance::CpuRange::kHousekeepingTextureReclamation);
         if (!ReleaseRetiredTextureImages()) {
+          REXLOG_ERROR("gta4-native: publish fail at ReleaseRetiredTextureImages frame={}", submitted_frame);
           return false;
         }
         finish_housekeeping_stage(performance::CpuRange::kHousekeepingTextureRetirement);
@@ -37482,11 +37484,16 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         detail_callback_phase.Set(profile::CpuPhase::kCapacity);
         const uint64_t native_profile_upload_capacity_begin =
             native_profiler_enabled ? rex::chrono::Clock::QueryHostTickCount() : 0;
-        if (!PrepareTemporalFrame()) return false;
+        if (!PrepareTemporalFrame()) {
+          REXLOG_ERROR("gta4-native: publish fail at PrepareTemporalFrame frame={}", submitted_frame);
+          return false;
+        }
         if (!EnsureFrameUploadCapacity(present_source)) {
+          REXLOG_ERROR("gta4-native: publish fail at EnsureFrameUploadCapacity frame={}", submitted_frame);
           return false;
         }
         if (!EnsureFrameConstantArenaCapacity()) {
+          REXLOG_ERROR("gta4-native: publish fail at EnsureFrameConstantArenaCapacity frame={}", submitted_frame);
           return false;
         }
         if (native_profiler_enabled) {
@@ -37682,6 +37689,7 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
               native_samplers_.size());
         }
         if (!textures_prepared) {
+          REXLOG_ERROR("gta4-native: publish fail at PrepareFrameTextures frame={}", submitted_frame);
           return false;
         }
         if (native_profile_frame_started) {
@@ -38030,6 +38038,13 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
         // Offscreen work may have been submitted successfully without
         // changing this mailbox image. Preserve its completion object for
         // lifetime safety, but do not publish/rotate an unwritten image.
+        if (!presenter_written) {
+          static std::atomic<uint32_t> unwritten_logs{0};
+          if (unwritten_logs.fetch_add(1, std::memory_order_relaxed) < 10) {
+            REXLOG_ERROR("gta4-native: publish fail presenter_written=false frame={} commands={}",
+                         submitted_frame, current_frame_.size());
+          }
+        }
         return presenter_written;
       },
       ui::GuestOutputProvenance{

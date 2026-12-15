@@ -2,15 +2,25 @@ package com.libertyrecomp;
 
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.PackageInfo;
 import android.content.res.AssetManager;
+import android.graphics.Typeface;
+import android.os.BatteryManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.SystemClock;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
@@ -19,6 +29,7 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.FileReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -68,6 +79,10 @@ public class LibertyActivity extends SDLActivity {
     private static final String LAUNCH_REPORT = "last_launch.txt";
     /** Intent extra from the launcher's "Play (Debug Log)". */
     static final String EXTRA_DEBUG_LOG = "debug_log";
+    static final String EXTRA_ZH_MENU = "zh_menu_preview";
+    /** Full Chinese pack (opt-in, off by default); USA RPF/XEX stay intact. */
+    static final String EXTRA_ZH_FULL = "zh_full";
+    static final String LAUNCHER_SETTINGS_MARKER = "# LibertyRecomp launcher graphics settings";
     /** Launcher "Performance test settings": no sun shadow map. */
     static final String EXTRA_SHADOWS_OFF = "perf_shadows_off";
     /** Launcher "Performance test settings": fixed 0.5 draw distance. */
@@ -102,6 +117,202 @@ public class LibertyActivity extends SDLActivity {
             android.util.Log.w("LibertyRecomp", "sustained performance mode: "
                     + (supported ? "on" : "not supported by this device"));
         }
+        setupOsd();
+    }
+
+    // ---------------------------------------------------------------------
+    // Debug OSD: FPS, frame time, CPU, memory, power.
+    //
+    // FPS and frame time come from the engine's perf counter registry through
+    // nativeGetPerf() (android_perf_jni.cpp); they read zero unless the game gets
+    // --diagnostics=true --diagnostics_categories=native-profiler.
+    //
+    // Everything else is read here rather than in native code, because Android
+    // denies /sys/class/power_supply and /sys/class/kgsl to app processes, so
+    // sysfs is not an option and BatteryManager is the only way to the current
+    // draw. GPU utilisation has no unprivileged source at all; frame time and
+    // draw calls stand in for it.
+    //
+    // Disable with "--osd=false" in args.txt.
+    // ---------------------------------------------------------------------
+    private static native float[] nativeGetPerf();
+
+    private TextView mOsd;
+    private Handler mOsdHandler;
+    private long mOsdLastTicks = -1L;
+    private long mOsdLastAt = 0L;
+    /** Set once nativeGetPerf() proves unavailable, so it is not called every second. */
+    private boolean mOsdPerfUnavailable;
+
+    private final Runnable mOsdTick = new Runnable() {
+        @Override
+        public void run() {
+            try {
+                updateOsd();
+            } catch (Throwable t) {
+                Log.w(TAG, "OSD update failed", t);
+            }
+            if (mOsdHandler != null) mOsdHandler.postDelayed(this, 1000);
+        }
+    };
+
+    private void setupOsd() {
+        if (mArguments != null) {
+            for (String argument : mArguments) {
+                if ("--osd=false".equals(argument)) return;
+            }
+        }
+        try {
+            mOsd = new TextView(this);
+            mOsd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            mOsd.setTypeface(Typeface.MONOSPACE);
+            mOsd.setTextColor(0xFFD8E2F0);
+            mOsd.setBackgroundColor(0x99000000);
+            mOsd.setPadding(14, 8, 14, 8);
+            mOsd.setClickable(false);
+            mOsd.setFocusable(false);
+            mOsd.setGravity(Gravity.START);
+            FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP | Gravity.END);
+            params.topMargin = 20;
+            params.rightMargin = 14;
+            addContentView(mOsd, params);
+        } catch (Throwable t) {
+            Log.w(TAG, "OSD view could not be added", t);
+            mOsd = null;
+            return;
+        }
+        mOsdHandler = new Handler(Looper.getMainLooper());
+        mOsdHandler.postDelayed(mOsdTick, 600);
+    }
+
+    private void updateOsd() {
+        if (mOsd == null) return;
+
+        float fps = 0f, frameMs = 0f, draws = 0f, queue = 0f, latencyMs = 0f;
+        if (!mOsdPerfUnavailable) {
+            try {
+                float[] perf = nativeGetPerf();
+                if (perf != null && perf.length >= 5) {
+                    fps = perf[0];
+                    frameMs = perf[1];
+                    draws = perf[2];
+                    queue = perf[3];
+                    latencyMs = perf[4];
+                }
+            } catch (Throwable t) {
+                // Library not loaded yet, or the symbol is missing.
+                mOsdPerfUnavailable = true;
+            }
+        }
+
+        StringBuilder line = new StringBuilder(192);
+        line.append(fps > 0f
+                ? String.format(Locale.US, "FPS %.1f  %.1f ms", fps, frameMs)
+                : "FPS n/a");
+
+        long now = SystemClock.elapsedRealtime();
+        long ticks = readSelfCpuTicks();
+        if (ticks >= 0) {
+            if (mOsdLastTicks >= 0 && now > mOsdLastAt) {
+                // utime+stime advance 100 ticks per second while one core is busy.
+                double percent = (ticks - mOsdLastTicks) * 1000.0 / (now - mOsdLastAt);
+                line.append(String.format(Locale.US, "  CPU %.0f%%", percent));
+            }
+            mOsdLastTicks = ticks;
+            mOsdLastAt = now;
+        }
+
+        long rssKb = readSelfRssKb();
+        if (rssKb > 0) line.append(String.format(Locale.US, "  %.0f MB", rssKb / 1024.0));
+        if (draws > 0f) line.append(String.format(Locale.US, "  %d draws", (int) draws));
+
+        line.append('\n').append(readPowerLine());
+        if (queue > 0f || latencyMs > 0f) {
+            line.append(String.format(Locale.US, "\naudio q%.0f  %.0f ms", queue, latencyMs));
+        }
+        mOsd.setText(line);
+    }
+
+    /** utime + stime of this process, in 10 ms clock ticks; -1 when unreadable. */
+    private static long readSelfCpuTicks() {
+        try (BufferedReader reader = new BufferedReader(new FileReader("/proc/self/stat"))) {
+            String stat = reader.readLine();
+            if (stat == null) return -1L;
+            // comm may contain spaces and parentheses, so split after the last ')'.
+            int close = stat.lastIndexOf(')');
+            if (close < 0 || close + 2 >= stat.length()) return -1L;
+            String[] fields = stat.substring(close + 2).split(" ");
+            // fields[0] is state (field 3); utime is field 14, stime field 15.
+            if (fields.length < 13) return -1L;
+            return Long.parseLong(fields[11]) + Long.parseLong(fields[12]);
+        } catch (Throwable t) {
+            return -1L;
+        }
+    }
+
+    private static long readSelfRssKb() {
+        try (BufferedReader reader = new BufferedReader(new FileReader("/proc/self/status"))) {
+            String line;
+            while ((line = reader.readLine()) != null) {
+                if (line.startsWith("VmRSS:")) {
+                    String[] parts = line.trim().split("\\s+");
+                    if (parts.length >= 2) return Long.parseLong(parts[1]);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return -1L;
+    }
+
+    /**
+     * Current draw, battery level and battery temperature. The current comes
+     * from BatteryManager (the only unprivileged source); voltage only exists
+     * on the sticky battery broadcast, so the two are combined here.
+     */
+    @SuppressWarnings("deprecation")
+    private String readPowerLine() {
+        StringBuilder out = new StringBuilder(96);
+        try {
+            Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            int voltageMv = battery != null
+                    ? battery.getIntExtra(BatteryManager.EXTRA_VOLTAGE, 0) : 0;
+            int level = battery != null ? battery.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) : -1;
+            int scale = battery != null ? battery.getIntExtra(BatteryManager.EXTRA_SCALE, 100) : 100;
+            int tenthsC = battery != null
+                    ? battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) : 0;
+
+            BatteryManager manager = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+            int microAmps = 0;
+            if (manager != null) {
+                try {
+                    microAmps = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                } catch (Throwable ignored) {
+                    microAmps = 0;
+                }
+            }
+            if (microAmps == Integer.MIN_VALUE) microAmps = 0;
+            // A few vendors report milliamps here instead of microamps.
+            if (microAmps != 0 && Math.abs(microAmps) < 20000) microAmps *= 1000;
+
+            if (microAmps != 0 && voltageMv > 0) {
+                double milliwatts = Math.abs(microAmps) * (voltageMv / 1000.0) / 1000.0;
+                out.append(String.format(Locale.US, "%.0f mW", milliwatts));
+            } else {
+                out.append("power n/a");
+            }
+            if (level >= 0 && scale > 0) {
+                out.append(String.format(Locale.US, "  %d%%", level * 100 / scale));
+            }
+            if (tenthsC > 0) {
+                out.append(String.format(Locale.US, "  %.1f C", tenthsC / 10.0));
+            }
+        } catch (Throwable t) {
+            out.append("power n/a");
+        }
+        return out.toString();
     }
 
     /**
@@ -226,13 +437,17 @@ public class LibertyActivity extends SDLActivity {
                 || a.startsWith("--gta4_native_water_reflection_interval")
                 || a.startsWith("--gta4_native_environment_reflection_interval"));
         arguments.add("--gta4_native_shadow_interval=" + (shadowsOff ? 0 : 1));
-        arguments.removeIf(a -> a.startsWith("--android_gpu_turbo"));
-        arguments.add("--android_gpu_turbo=" + intent.getBooleanExtra(EXTRA_GPU_TURBO, false));
+        if (intent.hasExtra(EXTRA_GPU_TURBO)) {
+            arguments.removeIf(a -> a.startsWith("--android_gpu_turbo"));
+            arguments.add("--android_gpu_turbo=" + intent.getBooleanExtra(EXTRA_GPU_TURBO, false));
+        }
         // Only adds: safe mode can also come from args.txt (scripts/regress.sh --safe).
         if (intent.getBooleanExtra(EXTRA_SAFE_MODE, false)) arguments.add("--gta4_safe_mode=true");
-        arguments.removeIf(a -> a.startsWith("--android_thermal_guard"));
-        arguments.add("--android_thermal_guard="
-                + intent.getBooleanExtra(EXTRA_THERMAL_GUARD, false));
+        if (intent.hasExtra(EXTRA_THERMAL_GUARD)) {
+            arguments.removeIf(a -> a.startsWith("--android_thermal_guard"));
+            arguments.add("--android_thermal_guard="
+                    + intent.getBooleanExtra(EXTRA_THERMAL_GUARD, false));
+        }
         if (intent.getBooleanExtra(EXTRA_HALF_DRAW_DISTANCE, false)) {
             // Fixed: the dynamic controller would lower it further.
             arguments.removeIf(a -> a.startsWith("--gta4_draw_distance_scale")
@@ -275,28 +490,33 @@ public class LibertyActivity extends SDLActivity {
         migrateArguments(argsFile);
         migrateConfig(new File(new File(dataRoot, "LibertyRecomp"), "native.toml"));
         List<String> arguments = new ArrayList<>(Arrays.asList(readArguments(argsFile)));
-        // The runtime's own log (warnings and errors at the default level) goes
-        // to logcat and Liberty Recompiled/logs, and ends up in crash reports.
-        // Both switches together: categories without --diagnostics=true make
-        // the runtime refuse to start.
-        boolean diagnosticsSet = false;
-        for (String argument : arguments) {
-            if (argument.startsWith("--diagnostics")) diagnosticsSet = true;
-        }
+        boolean verifyMenu = getIntent() != null && getIntent().getBooleanExtra(EXTRA_ZH_MENU, false);
+        boolean zhMenu = arguments.contains("--zh_menu_preview=true") || verifyMenu;
+        arguments.removeIf(a -> a.startsWith("--zh_menu_preview="));
+        File zhPack = new File(resources, "zh_menu.bin");
+        boolean preview = zhMenu && zhPack.length() == 5120;
+        setenv("LIBERTY_ZH_MENU", preview ? zhPack.getAbsolutePath() : "");
+        if (zhMenu) Log.i(TAG, "zh-menu: preview=" + preview + " bytes=" + zhPack.length());
+        // Full Chinese pack: opt-in via --zh_full=true or the launcher extra.
+        // The pack is a local, replaceable asset; game RPF/XEX are untouched.
+        boolean verifyFull = getIntent() != null && getIntent().getBooleanExtra(EXTRA_ZH_FULL, false);
+        boolean zhFull = arguments.contains("--zh_full=true") || verifyFull;
+        arguments.removeIf(a -> a.startsWith("--zh_full="));
+        File zhFullPack = new File(resources, "zh_full.bin");
+        boolean full = zhFull && zhFullPack.isFile() && zhFullPack.length() > 1024;
+        setenv("LIBERTY_ZH_FULL", full ? zhFullPack.getAbsolutePath() : "");
+        if (zhFull) Log.i(TAG, "zh-full: enabled=" + full + " bytes=" + zhFullPack.length());
         // "Play (Debug Log)" from the launcher: the runtime logs at info level
         // and the whole process log is recorded into files/debug_logs/.
         applyPerformanceTestArguments(arguments);
         mDebugLog = getIntent() != null && getIntent().getBooleanExtra(EXTRA_DEBUG_LOG, false);
-        if (mDebugLog) {
-            arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level"));
-            diagnosticsSet = false;
-            arguments.add("--log_level=info");
-            mDebugLogFile = DebugLog.start(dataRoot);
-        }
-        if (!diagnosticsSet) {
+        applyDiagnostics(arguments, mDebugLog);
+        if (verifyMenu && preview) {
+            arguments.removeIf(a -> a.startsWith("--diagnostics"));
             arguments.add("--diagnostics=true");
-            arguments.add("--diagnostics_categories=logging");
+            arguments.add("--diagnostics_categories=logging,native-profiler");
         }
+        if (mDebugLog) mDebugLogFile = DebugLog.start(dataRoot);
         addInstallSources(new File(dataRoot, "install"), arguments);
         for (int i = arguments.size() - 1; i >= 0; --i) {
             String argument = arguments.get(i);
@@ -568,10 +788,34 @@ public class LibertyActivity extends SDLActivity {
         }
     }
 
+    // Debug logging overrides this launch only. Keep the counters feeding the
+    // OSD on both debug launches and first launch with the bundled defaults.
+    private static void applyDiagnostics(List<String> arguments, boolean debugLog) {
+        if (debugLog) {
+            arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level="));
+            arguments.add("--log_level=info");
+        } else {
+            for (String argument : arguments) {
+                if (argument.startsWith("--diagnostics")) return;
+            }
+        }
+        arguments.add("--diagnostics=true");
+        arguments.add(arguments.contains("--osd=false")
+                ? "--diagnostics_categories=logging"
+                : "--diagnostics_categories=logging,native-profiler");
+    }
+
     private static void migrateArguments(File file) {
         if (!file.isFile()) return;
         try {
             List<String> lines = Files.readAllLines(file.toPath(), StandardCharsets.UTF_8);
+            // Current profiles deliberately set native, 30 FPS and VSync.
+            // Older launcher saves predate the marker, but include the unified AA flag.
+            for (String raw : lines) {
+                String line = cleanLine(raw);
+                if (line.equals(LAUNCHER_SETTINGS_MARKER)
+                        || line.startsWith("--gta4_native_anti_aliasing_unified=")) return;
+            }
             boolean changed = false;
             for (int i = lines.size() - 1; i >= 0; --i) {
                 for (String[] migration : ARGUMENT_MIGRATIONS) {

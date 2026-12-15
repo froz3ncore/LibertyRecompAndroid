@@ -27,6 +27,8 @@
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
 #include <rex/graphics/gta4_native/anti_aliasing_policy.h>
+#include <rex/graphics/gta4_native/zh_menu.h>
+#include <rex/graphics/gta4_native/zh_full.h>
 #include <rex/graphics/gta4_native/supersampling_policy.h>
 #include <rex/graphics/gta4_native/upscaling_policy.h>
 #include <rex/graphics/video_mode_util.h>
@@ -4853,7 +4855,7 @@ extern "C" void sub_822C89D0(PPCContext& ctx, uint8_t* base) {
   __imp__sub_822C89D0(ctx, base);
 }
 
-extern "C" void sub_821F1670(PPCContext& ctx, uint8_t* base) {
+static void DrawFontQuad(PPCContext& ctx, uint8_t* base) {
   const uint32_t rectangle = ctx.r3.u32;
   if (!IsNativeMode() || !REXCVAR_GET(gta4_native_pixel_snap_fonts) || !rectangle) {
     __imp__sub_821F1670(ctx, base);
@@ -4904,6 +4906,402 @@ extern "C" void sub_821F1670(PPCContext& ctx, uint8_t* base) {
   for (size_t index = 0; index < kCoordinateOffsets.size(); ++index) {
     StoreU32(base, rectangle + kCoordinateOffsets[index], original[index]);
   }
+}
+
+// Glyph state block the guest reads inside sub_821F1EE0. Byte +37 selects the
+// font descriptor whose texture gets bound; we only read it, to pick the
+// matching retail [MAP] for ASCII glyphs.
+constexpr uint32_t kZhGlyphState = 0x82A94478;
+constexpr uint32_t kZhFontField = kZhGlyphState + 37;
+
+// x-normalized advance of one token. CJK is square (advance == line height);
+// ASCII keeps the retail measure so digits and spacing stay proportional.
+static float TokenAdvance(PPCContext& ctx, uint8_t* base, const gta4::zh_full::Token& t,
+                          float cjk) {
+  using namespace gta4::zh_full;
+  switch (t.kind) {
+    case TokenKind::kAscii: {
+      if (t.byte < 32) return 0.0f;  // control bytes carry no advance
+      PPCContext measure = ctx;
+      measure.r3.u64 = uint64_t(t.byte) - 32;
+      measure.r4.u64 = 1;
+      __imp__sub_821F1588(measure, base);
+      const float advance = float(measure.f1.f64);
+      return advance > 0 ? advance : 0.0f;
+    }
+    case TokenKind::kChinese: return cjk;
+    case TokenKind::kSeparator: return cjk * 0.5f;  // 0x8091 blank, width pending
+    default: return 0.0f;                           // handled by LookupIconToken
+  }
+}
+
+// Icon commands (~INPUT_ENTER~, ~PAD_A~ ...): the guest's own command parser
+// resolves the token through the current input bindings to a symbol id, and
+// sub_821F1EE0's symbol branch draws the button sprite. The parser reads guest
+// memory, so the token is copied into scratch space just below the current
+// guest stack frame (above the frame the nested call will use) and only the
+// symbol id it writes is read back. Colour/newline commands yield 0.
+static uint32_t ResolveIconSymbol(PPCContext& ctx, uint8_t* base,
+                                  std::string_view token) {
+  if (token.size() < 3 || token.size() > 44 || token.front() != '~' || token.back() != '~')
+    return 0;
+  const uint32_t stack = ctx.r1.u32;
+  if (stack < 0x800) return 0;
+  const uint32_t scratch = (stack - 0x200) & ~15u;
+  for (size_t i = 0; i < token.size(); ++i)
+    StoreU8(base, scratch + uint32_t(i), uint8_t(token[i]));
+  StoreU8(base, scratch + uint32_t(token.size()), 0);
+  const uint32_t colour_out = scratch + 64;
+  const uint32_t symbol_out = scratch + 80;
+  StoreU32(base, colour_out, 0);
+  StoreU32(base, symbol_out, 0);
+  PPCContext call = ctx;
+  call.r1.u64 = uint64_t(stack - 0x400);
+  call.r3.u64 = scratch;
+  call.r4.u64 = colour_out;
+  call.r5.u64 = LoadU8(base, kZhGlyphState + 32);
+  call.r6.u64 = 0;
+  call.r7.u64 = symbol_out;
+  call.r8.u64 = 0;
+  __imp__sub_821F46F8(call, base);
+  return LoadU32(base, symbol_out);
+}
+
+// Width of a symbol glyph: sub_821F5788 advances the pen by
+// weight[symbol] * state+16 + state+40 (table at 0x82B99FA0; ids >= 1000 use
+// the scalar at 0x82B99F9C). Same formula the retail batch loop uses.
+static float SymbolAdvance(uint8_t* base, uint32_t symbol) {
+  constexpr uint32_t kSymbolWeights = 0x82B99FA0;
+  constexpr uint32_t kSymbolWide = 0x82B99F9C;
+  const float size = LoadF32(base, kZhGlyphState + 16);
+  const float spacing = LoadF32(base, kZhGlyphState + 40);
+  const float w = symbol >= 1000 ? LoadF32(base, kSymbolWide)
+                                 : LoadF32(base, kSymbolWeights + symbol * 4);
+  return w > 0 ? w * size + spacing : 0.0f;
+}
+
+// Cache symbol ids per token text: resolving is a guest call and the icon
+// commands repeat across rows/frames.
+static uint32_t LookupIconToken(PPCContext& ctx, uint8_t* base, std::string_view token) {
+  if (token.empty() || token.size() > 44) return 0;
+  uint64_t h = 1469598103934665603ull;
+  for (char c : token) h = (h ^ uint8_t(c)) * 1099511628211ull;
+  struct Entry { uint64_t hash; uint32_t len; char text[48]; uint32_t symbol; };
+  static thread_local std::array<Entry, 64> cache{};
+  static thread_local unsigned used = 0;
+  for (unsigned i = 0; i < used; ++i) {
+    if (cache[i].hash == h && cache[i].len == token.size() &&
+        std::memcmp(cache[i].text, token.data(), token.size()) == 0)
+      return cache[i].symbol;
+  }
+  const uint32_t symbol = ResolveIconSymbol(ctx, base, token);
+  if (used < cache.size()) {
+    cache[used].hash = h;
+    cache[used].len = uint32_t(token.size());
+    std::memcpy(cache[used].text, token.data(), token.size());
+    cache[used].symbol = symbol;
+    ++used;
+  }
+  return symbol;
+}
+
+uint32_t GTA4_ZhFullLookupIconToken(PPCContext& ctx, uint8_t* base, std::string_view token) {
+  return LookupIconToken(ctx, base, token);
+}
+
+float GTA4_ZhFullSymbolAdvance(uint8_t* base, uint32_t symbol) {
+  return SymbolAdvance(base, symbol);
+}
+
+// Where the guest keeps the texture descriptor per font id: inside
+// sub_821F1EE0 it computes [0x82B99B9C + font*500] and calls sub_8227EE00 with
+// it, but only once per call and AFTER queueing the quads. Switching between
+// Chinese atlases mid-run means doing that bind ourselves.
+constexpr uint32_t kZhFontDescTable = 0x82B99B9C;
+
+// Diagnostic sink: REXLOG does not reach logcat on this build, and the menu
+// geometry has to be inspectable on device.
+#ifdef __ANDROID__
+#include <android/log.h>
+#define ZH_LOG(...) __android_log_print(ANDROID_LOG_WARN, "zh-full", __VA_ARGS__)
+#else
+#define ZH_LOG(...) REXLOG_WARN(__VA_ARGS__)
+#endif
+constexpr unsigned kZhMaxLines = 6;
+
+// Bind the atlas that owns `font`. r1 (guest stack) must stay valid, so the
+// register file is copied rather than zero-initialised.
+static void BindFontAtlas(PPCContext& ctx, uint8_t* base, uint32_t font) {
+  if (font >= gta4::zh_full::kFontCount) return;
+  const uint32_t descriptor = LoadU32(base, kZhFontDescTable + font * 500);
+  if (!descriptor) return;
+  PPCContext bind = ctx;
+  bind.r3.u64 = descriptor;
+  __imp__sub_8227EE00(bind, base);
+}
+
+// Full Chinese pack: draw the replacement string ourselves, one quad per
+// token. The guest already laid out the retail English source and computed a
+// glyph box plus UV rectangle in sub_821F1EE0; we overwrite both, exactly like
+// the verified v8 path, and walk the whole string with the shared parser so
+// double bytes are never split.
+//
+// Layout rules:
+//   * Chinese glyphs live in the retail atlases' ink-free tail blocks, split by
+//     frequency across font1/2/3. Each glyph carries its owning atlas, so the
+//     texture is rebound only when a run crosses into another atlas. Nothing is
+//     written inside a used 128px block, so retail English stays clean.
+//   * ASCII/digits use the retail cells of the font this batch selected, under
+//     the [MAP] order of that font, so numbers keep full resolution.
+//   * `~n~` starts a new line: pitch is one box height plus slack, going in the
+//     same direction as the retail box ordering (y-down).
+//   * Every advance is scaled by min(1, available/natural) per line, so a long
+//     line shrinks instead of colliding with its neighbours.
+static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
+                           const gta4::zh_full::Data& data) {
+  using namespace gta4::zh_full;
+  auto* run = drawing;
+  if (!run || ctx.lr != 0x821F2308 || !IsNativeMode()) return false;
+  const uint32_t box = ctx.r3.u32, uv = ctx.r4.u32;
+  uint32_t width = LoadU32(base, kPrimaryVideoWidthGlobal);
+  uint32_t height = LoadU32(base, kPrimaryVideoHeightGlobal);
+  if (!width || !height) {
+    width = LoadU32(base, kSecondaryVideoWidthGlobal);
+    height = LoadU32(base, kSecondaryVideoHeightGlobal);
+  }
+  if (!width || !height || !box || !uv) return false;
+
+  const float x = LoadF32(base, box);
+  const float y_top = LoadF32(base, box + 4), y_bottom = LoadF32(base, box + 12);
+  // Box height in x-normalized units: one full-width CJK cell.
+  const float cjk = std::abs(y_bottom - y_top) * float(height) / float(width);
+  if (!(cjk > 0) || !(run->width > 0)) return false;
+  const bool flip = LoadF32(base, uv + 4) > LoadF32(base, uv + 12);
+  const float middle = (y_top + y_bottom) * 0.5f;
+  const float y_scale = float(width) / float(height);  // x units -> y units
+  uint32_t retail_font = LoadU8(base, kZhFontField);
+  if (retail_font >= kFontCount) retail_font = 0;
+
+  // Layout pass: honour explicit breaks and measure every line on its own.
+  std::array<float, kZhMaxLines> line_width{};
+  unsigned line = 0, lines = 1;
+  float natural = 0;
+  for (size_t p = 0; p < run->text.size();) {
+    const Token t = NextToken(run->text, p, &data);
+    if (t.kind == TokenKind::kEnd || !t.bytes) break;
+    if (t.force_wrap) {
+      if (line + 1 < kZhMaxLines) { ++line; ++lines; }
+      continue;
+    }
+    float advance = 0.0f;
+    if (t.kind == TokenKind::kCommand || t.kind == TokenKind::kPadIcon) {
+      const std::string_view token = run->text.substr(p - t.bytes, t.bytes);
+      const uint32_t symbol = LookupIconToken(ctx, base, token);
+      if (symbol) advance = SymbolAdvance(base, symbol);
+    } else {
+      advance = TokenAdvance(ctx, base, t, cjk);
+    }
+    natural += advance;
+    line_width[line] += advance;
+  }
+  if (!(natural > 0)) return false;
+
+  const float avail = run->width / float(lines);
+  float scale = 1.0f;
+  for (unsigned i = 0; i < lines; ++i)
+    if (line_width[i] > avail) scale = std::min(scale, avail / line_width[i]);
+  scale = std::min(scale, 1.0f);
+
+  // Centered fragments (such as wrapped subtitles whose retail box is centered
+  // around x=0.5) stay centered inside their retail width; left-edge fragments
+  // (such as HUD help boxes) anchor at the box left edge.
+  const bool center_fragment =
+      run->left_align && std::abs((x + avail * 0.5f) - 0.5f) < 0.08f;
+  std::array<float, kZhMaxLines> line_left{};
+  for (unsigned i = 0; i < lines; ++i)
+    line_left[i] = (run->left_align && !center_fragment)
+                       ? x
+                       : x + (avail - line_width[i] * scale) * 0.5f;
+
+  // One line advance, in the direction the retail box already runs.
+  const float pitch = std::abs(y_bottom - y_top) * 1.2f;
+  const float down = std::copysign(pitch, y_bottom - y_top);
+
+  unsigned drawn = 0;
+  unsigned bound = ~0u;
+  unsigned glyph_atlas = 0;
+  line = 0;
+  float pen = line_left[0];
+  for (size_t p = 0; p < run->text.size();) {
+    const Token t = NextToken(run->text, p, &data);
+    if (t.kind == TokenKind::kEnd || !t.bytes) break;
+    if (t.force_wrap) {
+      if (line + 1 < kZhMaxLines) ++line;
+      pen = line_left[line];
+      continue;
+    }
+    float raw_advance = 0.0f;
+    uint32_t icon_symbol = 0;
+    std::string_view icon_token;
+    if (t.kind == TokenKind::kCommand || t.kind == TokenKind::kPadIcon) {
+      icon_token = run->text.substr(p - t.bytes, t.bytes);
+      icon_symbol = LookupIconToken(ctx, base, icon_token);
+      if (icon_symbol) raw_advance = SymbolAdvance(base, icon_symbol);
+    } else {
+      raw_advance = TokenAdvance(ctx, base, t, cjk);
+    }
+    const float advance = raw_advance * scale;
+    const float line_middle = middle + float(line) * down;
+    if (t.kind == TokenKind::kAscii) {
+      const uint8_t cell = data.ascii_cell(retail_font, t.byte);
+      if (cell != kNoAsciiCell && advance > 0) {
+        if (bound != retail_font) { BindFontAtlas(ctx, base, retail_font); bound = retail_font; }
+        constexpr float kRetailStep = 1.0f / 16.0f;  // 128px cell in a 2048 atlas
+        const float u0 = float(cell % 16) * kRetailStep;
+        const float v0 = float(cell / 16) * kRetailStep;
+        StoreF32(base, box, pen);
+        StoreF32(base, box + 4, y_top + float(line) * down);
+        StoreF32(base, box + 8, pen + advance);
+        StoreF32(base, box + 12, y_bottom + float(line) * down);
+        StoreF32(base, uv, u0);
+        StoreF32(base, uv + 4, v0 + (flip ? kRetailStep : 0.0f));
+        StoreF32(base, uv + 8, u0 + kRetailStep);
+        StoreF32(base, uv + 12, v0 + (flip ? 0.0f : kRetailStep));
+        PPCContext glyph = ctx;
+        DrawFontQuad(glyph, base);
+        ++drawn;
+      }
+    } else if (t.kind == TokenKind::kChinese) {
+      const Slot* s = t.glyph_known ? data.slot(t.glyph) : nullptr;
+      if (s && s->ink && advance > 0) {
+        if (bound != s->font) {
+          const unsigned atlas_before = bound;
+          BindFontAtlas(ctx, base, s->font);
+          bound = s->font;
+          if (bound != atlas_before && s->font != retail_font) ++glyph_atlas;
+        }
+        const CellUV cell = CellGeometry(s->px, s->py);
+        // The retail box is y-down (box+12 < box+4). Preserve that ordering
+        // instead of forcing "top/bottom": swapping the corners mirrors the
+        // glyph vertically (an entire menu came out upside down once).
+        const float half = std::copysign(advance * y_scale * 0.5f, y_bottom - y_top);
+        StoreF32(base, box, pen);
+        StoreF32(base, box + 4, line_middle - half);
+        StoreF32(base, box + 8, pen + advance);
+        StoreF32(base, box + 12, line_middle + half);
+        StoreF32(base, uv, cell.u0);
+        StoreF32(base, uv + 4, cell.v0 + (flip ? cell.du : 0.0f));
+        StoreF32(base, uv + 8, cell.u0 + cell.du);
+        StoreF32(base, uv + 12, cell.v0 + (flip ? 0.0f : cell.du));
+        PPCContext glyph = ctx;
+        DrawFontQuad(glyph, base);
+        ++drawn;
+      }
+    } else if (icon_symbol && advance > 0) {
+      // Let the guest's own symbol branch draw the button icon at the pen:
+      // it computes the sprite quad/UV from its texture tables. drawing is
+      // cleared so the stock sub_821F1670 path runs, and state+44 (the symbol
+      // field) is restored afterwards.
+      const uint32_t saved_symbol = LoadU32(base, kZhGlyphState + 44);
+      StoreU32(base, kZhGlyphState + 44, icon_symbol);
+      PPCContext icon = ctx;
+      icon.r5.u64 = 224;  // symbol branch ignores r5; keep it a padded byte
+      icon.f1.f64 = double(pen);
+      icon.f2.f64 = double(run->retail_y + float(line) * down);
+      auto* saved_drawing = drawing;
+      drawing = nullptr;
+      __imp__sub_821F1EE0(icon, base);
+      drawing = saved_drawing;
+      StoreU32(base, kZhGlyphState + 44, saved_symbol);
+      // The symbol branch rebinds the batch font atlas on exit.
+      bound = retail_font;
+      ++drawn;
+    }
+    pen += advance;
+  }
+  // Leave the batch's own atlas bound: the guest re-binds at the end of
+  // sub_821F1EE0, but not if it thinks the descriptor is unchanged.
+  if (bound != ~0u && bound != retail_font) BindFontAtlas(ctx, base, retail_font);
+  if (drawn) {
+    run->drawn = true;
+    run->drawn_glyphs = drawn;
+    // One line per distinct box (deduped by quantised geometry), so every menu
+    // row is captured once instead of spamming every frame.
+    static std::array<uint32_t, 64> seen_boxes{};
+    static size_t seen_count = 0;
+    static std::atomic<bool> lock{false};
+    const float dy = y_bottom - y_top;
+    const uint32_t key = uint32_t(std::llround(y_top * 1e4f)) * 2654435761u ^
+                         uint32_t(std::llround(dy * 1e4f));
+    while (lock.exchange(true, std::memory_order_acquire)) {}
+    bool fresh = true;
+    for (size_t i = 0; i < seen_count; ++i)
+      if (seen_boxes[i] == key) { fresh = false; break; }
+    if (fresh && seen_count < seen_boxes.size()) seen_boxes[seen_count++] = key;
+    lock.store(false, std::memory_order_release);
+    if (fresh)
+      ZH_LOG("run glyphs=%u lines=%u scale=%.3f width=%.4f box=[%.4f %.4f %.4f %.4f] cjk=%.4f mid=%.4f font=%u binds=%u align=%d",
+             drawn, lines, double(scale), double(run->width),
+             double(x), double(y_top), double(LoadF32(base, box + 8)), double(y_bottom),
+             double(cjk), double(middle), retail_font, glyph_atlas, int(run->left_align));
+  }
+  return drawn != 0;
+}
+
+extern "C" void sub_821F1670(PPCContext& ctx, uint8_t* base) {
+  // Full Chinese pack takes precedence over the 5-glyph v8 preview.
+  if (gta4::zh_full::drawing) {
+    if (const auto* data = gta4::zh_full::Data::Load()) {
+      if (DrawChineseRun(ctx, base, *data)) return;
+    }
+  }
+  auto* run = gta4::zh_menu::drawing;
+  if (!run || ctx.lr != 0x821F2308 || !IsNativeMode()) {
+    DrawFontQuad(ctx, base);
+    return;
+  }
+  // These two rectangles are local to the current retail glyph's stack frame.
+  const uint32_t box = ctx.r3.u32, uv = ctx.r4.u32;
+  uint32_t width = LoadU32(base, kPrimaryVideoWidthGlobal);
+  uint32_t height = LoadU32(base, kPrimaryVideoHeightGlobal);
+  if (!width || !height) {
+    width = LoadU32(base, kSecondaryVideoWidthGlobal);
+    height = LoadU32(base, kSecondaryVideoHeightGlobal);
+  }
+  if (!width || !height || !box || !uv) {
+    DrawFontQuad(ctx, base);
+    return;
+  }
+  const float x = LoadF32(base, box);
+  const float y0 = LoadF32(base, box + 4), y1 = LoadF32(base, box + 12);
+  const float step = std::min(run->width / run->label.count,
+                              std::abs(y1 - y0) * float(height) / float(width));
+  if (!(step > 0)) {
+    DrawFontQuad(ctx, base);
+    return;
+  }
+  const float left = x + (run->width - step * run->label.count) * 0.5f;
+  const float half = std::copysign(step * float(width) / float(height) * 0.5f, y1 - y0);
+  const float middle = (y0 + y1) * 0.5f;
+  const bool flip = LoadF32(base, uv + 4) > LoadF32(base, uv + 12);
+  for (unsigned i = 0; i < run->label.count; ++i) {
+    unsigned cell = gta4::zh_menu::kFirstCell + run->label.first + i;
+    StoreF32(base, box, left + step * i);
+    StoreF32(base, box + 4, middle - half);
+    StoreF32(base, box + 8, left + step * (i + 1));
+    StoreF32(base, box + 12, middle + half);
+    StoreF32(base, uv, float(cell % 16) / 16);
+    StoreF32(base, uv + 4, float(cell / 16 + unsigned(flip)) / 16);
+    StoreF32(base, uv + 8, float(cell % 16 + 1) / 16);
+    StoreF32(base, uv + 12, float(cell / 16 + unsigned(!flip)) / 16);
+    PPCContext glyph = ctx;
+    DrawFontQuad(glyph, base);
+  }
+  run->drawn = true;
+  static std::atomic<unsigned> traces{0};
+  if (traces.fetch_add(1, std::memory_order_relaxed) < 12)
+    REXLOG_WARN("zh-menu: label={} count={} position={},{} advance={} flip={}",
+                run->label.text, run->label.count, left, middle, step, flip);
 }
 
 extern "C" void sub_82270A08(PPCContext& ctx, uint8_t* base) {

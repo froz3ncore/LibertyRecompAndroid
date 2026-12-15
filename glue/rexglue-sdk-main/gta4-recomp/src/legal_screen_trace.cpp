@@ -1,11 +1,13 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 
 #include <xxhash.h>
 
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
+#include <rex/graphics/gta4_native/zh_full.h>
 #include <rex/logging.h>
 
 #include "gta4_init.h"
@@ -114,6 +116,16 @@ extern "C" void sub_82144800(PPCContext& ctx, uint8_t* base) {
 
 extern "C" void sub_821F6E38(PPCContext& ctx, uint8_t* base) {
   const gta4::aspect::Scope layout_scope(gta4::aspect::TextUi(ctx, base));
+  // Remember the full sentence before the engine word-wraps it: the batch
+  // layer later only sees line fragments, so wrapped help/subtitle text can
+  // only be translated by tracing fragments back to this full string.
+  if (base && ctx.r5.u32) {
+    const auto text = FingerprintGuestText(base, ctx.r5.u32);
+    if (text.length > 0 && text.length <= 2048) {
+      gta4::zh_full::RememberSubmitted(std::string_view(
+          reinterpret_cast<const char*>(GuestPointer(base, ctx.r5.u32)), text.length));
+    }
+  }
   GTA4_TouchObserveHudSubmit(ctx, base);
   GTA4_FontSelectionTraceText(ctx, base);
   if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kLegal) &&

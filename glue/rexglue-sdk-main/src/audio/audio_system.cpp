@@ -46,7 +46,7 @@
 // hitches, on the Retroid Pocket 5 and on a Snapdragon 8 Elite phone.
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, REX_PLATFORM_ANDROID ? 32 : 64, "Audio",
-    "Maximum buffered guest audio blocks (range 1-64). The backend selects the initial depth.");
+    "Maximum buffered guest audio blocks (range 1-128). The backend selects the initial depth.");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch

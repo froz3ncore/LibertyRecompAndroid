@@ -794,3 +794,11 @@ CMakeUserPresets.json
 !/tools/tests/test_metal_shader_archive.py
 !/tools/vulkan/*.py
 !/glue/rexglue-sdk-main/cmake/fidelityfx_shader_compiler.py
+!/tools/android/pack_zh_full.py
+
+# Local agent notes and translation inputs
+/*.miora
+/zh_fonts.raw
+/zh_data.bin
+/zh_full.bin
+/zh_menu.bin

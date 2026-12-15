@@ -67,7 +67,7 @@ class AudioSystem : public system::IAudioSystem {
                                 AudioDriver** out_driver) = 0;
   virtual void DestroyDriver(AudioDriver* driver) = 0;
 
-  static constexpr size_t kMaximumQueuedFrames = 64;
+  static constexpr size_t kMaximumQueuedFrames = 128;
 
   memory::Memory* memory_ = nullptr;
   runtime::FunctionDispatcher* function_dispatcher_ = nullptr;

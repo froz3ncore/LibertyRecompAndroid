@@ -21,7 +21,7 @@ function(_rexglue_ffx_write_if_changed path content)
 endfunction()
 
 # ── Dependency validation ────────────────────────────────────────────────
-if(NOT WIN32)
+if(NOT CMAKE_HOST_WIN32)
     find_package(Vulkan QUIET)
     if(NOT Vulkan_FOUND)
         message(WARNING
@@ -63,7 +63,7 @@ if(NOT fidelityfx_POPULATED)
     FetchContent_Populate(fidelityfx)
 endif()
 
-if(NOT WIN32)
+if(NOT CMAKE_HOST_WIN32)
     # Ninja's shell expands the SDK's unquoted -DOPTION={0,1} into two
     # definitions. VERBATIM alone does not escape braces on Unix. Overlay this build
     # file and symlink the remaining pinned tree; leave FetchContent pristine.
@@ -184,6 +184,24 @@ endif()
 # We only link against these targets internally, so no public includes are
 # needed on the exported interface.
 if(TARGET amd_fidelityfx_vk)
+    if(ANDROID AND TARGET ffx_backend_vk_x64)
+        # Qualcomm Adreno (vendorID 0x5143) exhibits temporal shimmer/jitter under
+        # FSR3 FP16 shader permutations; keep FP32 shader permutations on Qualcomm.
+        set(_rexglue_ffx_vk "${fidelityfx_SOURCE_DIR}/sdk/src/backends/vk/ffx_vk.cpp")
+        file(READ "${_rexglue_ffx_vk}" _rexglue_ffx_vk_source)
+        string(REPLACE
+            "deviceCapabilities->fp16Supported = (bool)shaderFloat18Int8Features.shaderFloat16;"
+            "VkPhysicalDeviceProperties rexglue_vk_props{};\n            vkGetPhysicalDeviceProperties(context->physicalDevice, &rexglue_vk_props);\n            deviceCapabilities->fp16Supported = (rexglue_vk_props.vendorID != 0x5143) && (bool)shaderFloat18Int8Features.shaderFloat16;"
+            _rexglue_ffx_vk_source "${_rexglue_ffx_vk_source}")
+        set(_rexglue_ffx_vk_overlay "${fidelityfx_BINARY_DIR}/ffx_vk_adreno_fp32.cpp")
+        _rexglue_ffx_write_if_changed("${_rexglue_ffx_vk_overlay}" "${_rexglue_ffx_vk_source}")
+        get_target_property(_rexglue_ffx_vk_sources ffx_backend_vk_x64 SOURCES)
+        list(TRANSFORM _rexglue_ffx_vk_sources REPLACE "^(.*/)?ffx_vk\\.cpp$" "${_rexglue_ffx_vk_overlay}")
+        set_property(TARGET ffx_backend_vk_x64 PROPERTY SOURCES "${_rexglue_ffx_vk_sources}")
+    endif()
+    if(ANDROID)
+        target_link_options(amd_fidelityfx_vk PRIVATE "-Wl,-z,max-page-size=16384")
+    endif()
     set_target_properties(amd_fidelityfx_vk PROPERTIES
         INTERFACE_INCLUDE_DIRECTORIES ""
     )

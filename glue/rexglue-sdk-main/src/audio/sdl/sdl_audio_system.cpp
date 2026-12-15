@@ -32,7 +32,9 @@ void SDLAudioSystem::Initialize() {
 X_STATUS SDLAudioSystem::CreateDriver([[maybe_unused]] size_t index,
                                       rex::thread::Semaphore* semaphore, AudioDriver** out_driver) {
   assert_not_null(out_driver);
-  auto driver = new SDLAudioDriver(memory_, semaphore);
+  const uint32_t prebuffer_blocks =
+      std::min<uint32_t>(48, std::max<uint32_t>(1, queued_frames_ / 2));
+  auto driver = new SDLAudioDriver(memory_, semaphore, prebuffer_blocks);
   if (!driver->Initialize()) {
     driver->Shutdown();
     delete driver;

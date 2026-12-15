@@ -7,6 +7,8 @@
 #include <memory>
 #include <mutex>
 #include <rex/filesystem.h>
+#include <rex/graphics/gta4_native/zh_menu.h>
+#include <rex/graphics/gta4_native/zh_full.h>
 #include <rex/logging.h>
 #include <rex/ui/image_decode.h>
 #include <xxhash.h>
@@ -73,6 +75,17 @@ const VectorFontAtlas* FindVectorFontAtlas(VectorFontSet set, size_t atlas_index
     }
     atlas.alpha.resize(size_t(width) * height);
     for (size_t i = 0; i < atlas.alpha.size(); ++i) atlas.alpha[i] = rgba[i * 4 + 3];
+    if (set == VectorFontSet::kGta4) {
+      // Full pack takes precedence; the 5-glyph preview and the full pack
+      // share atlas space and must never be mixed.
+      if (const auto* full = gta4::zh_full::Data::Load()) {
+        const bool added = full->Populate(atlas.alpha, unsigned(atlas_index));
+        REXLOG_WARN("zh-full: atlas={} populated={}", atlas.filename, added);
+      } else if (const auto* tiles = gta4::zh_menu::Load()) {
+        const bool added = gta4::zh_menu::Populate(atlas.alpha, *tiles);
+        REXLOG_WARN("zh-menu: atlas={} populated={}", atlas.filename, added);
+      }
+    }
     REXLOG_INFO("native-fonts: loaded atlas={} extent={} alpha-hash={:016X}",
                 atlas.filename, kFontAtlasExtent, XXH3_64bits(atlas.alpha.data(), atlas.alpha.size()));
   });

@@ -11,9 +11,12 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
 #include <mutex>
 #include <queue>
 #include <stack>
+#include <vector>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -24,7 +27,8 @@ namespace rex::audio::sdl {
 
 class SDLAudioDriver : public AudioDriver {
  public:
-  SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore);
+  SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore,
+                 uint32_t prebuffer_blocks = 12);
   ~SDLAudioDriver() override;
 
   bool Initialize();
@@ -52,9 +56,20 @@ class SDLAudioDriver : public AudioDriver {
   static const uint32_t frame_samples_ = frame_channels_ * channel_samples_;
   static const uint32_t frame_size_ = sizeof(float) * frame_samples_;
   static const uint32_t silent_frame_duration_microseconds_ = 5333;
+  static constexpr uint32_t kMaxBatchBlocks = 32;
+
+  uint32_t prebuffer_blocks_ = 12;
+  bool stream_started_ = false;
+  bool has_first_submit_ = false;
+  std::chrono::steady_clock::time_point first_submit_time_{};
+  bool underrun_active_ = false;
+  std::array<float, frame_channels_> last_samples_ = {};
+  std::vector<float> callback_scratch_;
+
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+  uint32_t guest_zero_frames_ = 0;
 };
 
 }  // namespace rex::audio::sdl
