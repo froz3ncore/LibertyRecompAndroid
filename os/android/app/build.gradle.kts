@@ -1,3 +1,7 @@
+import java.time.LocalDate
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
 // LibertyRecomp Android — :app module.
 //
 // Gradle never runs CMake. The native side (libmain.so, librexruntime.so,
@@ -16,6 +20,28 @@ plugins {
 val sdlJavaDir = rootProject.file(
     "../../glue/rexglue-sdk-main/thirdparty/sdl3/android-project/app/src/main/java")
 
+fun gitOutput(vararg args: String): String {
+    return try {
+        val proc = ProcessBuilder(listOf("git", *args))
+            .directory(rootProject.file("../.."))
+            .redirectErrorStream(true)
+            .start()
+        val out = proc.inputStream.bufferedReader().readText().trim()
+        if (proc.waitFor() == 0) out else ""
+    } catch (_: Exception) {
+        ""
+    }
+}
+
+val gitSha = gitOutput("rev-parse", "--short=7", "HEAD").ifEmpty { "nogit" }
+val gitCount = gitOutput("rev-list", "--count", "HEAD").toIntOrNull() ?: 0
+val buildDate = LocalDate.now(ZoneOffset.ofHours(8))
+    .format(DateTimeFormatter.ofPattern("MMdd"))
+val computedVersionCode = (findProperty("libertyVersionCode") as String?)?.toIntOrNull()
+    ?: (100 + gitCount)
+val computedVersionName = (findProperty("libertyVersionName") as String?)
+    ?: "0.6.0-beta+$buildDate.$gitSha"
+
 android {
     namespace   = "com.libertyrecomp"
     compileSdk  = 35
@@ -26,8 +52,8 @@ android {
         // 28: ASharedMemory (26) for guest memory and AAudio (27) for audio.
         minSdk        = 29
         targetSdk     = 35
-        versionCode   = 18
-        versionName   = "0.5.9.3"
+        versionCode   = computedVersionCode
+        versionName   = computedVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a")

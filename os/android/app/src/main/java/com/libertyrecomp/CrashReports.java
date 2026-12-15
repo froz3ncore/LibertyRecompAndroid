@@ -4,22 +4,28 @@ import android.app.ActivityManager;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.content.pm.PackageInfo;
 import android.os.Build;
 import android.util.Log;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 
 /**
  * Crash reports for players without adb.
@@ -213,11 +219,159 @@ final class CrashReports {
         Log.i(TAG, "saved " + report + ": " + summary);
     }
 
+    /** One-tap diagnostic bundle exported for sharing. */
+    static final class DiagnosticBundle {
+        final File zipFile;
+        final String summaryText;
+        final String headline;
+
+        DiagnosticBundle(File zipFile, String summaryText, String headline) {
+            this.zipFile = zipFile;
+            this.summaryText = summaryText;
+            this.headline = headline;
+        }
+    }
+
+    /** Packs crash reports, last launch info, driver/args config, and latest logs into a .zip. */
+    static DiagnosticBundle exportDiagnosticsZip(Context context, File dataRoot, String extraNote)
+            throws IOException {
+        File outDir = new File(context.getFilesDir(), LogShareProvider.SHARED_DIR);
+        if (!outDir.isDirectory() && !outDir.mkdirs()) {
+            throw new IOException("cannot create " + outDir);
+        }
+        File[] oldZips = outDir.listFiles((d, n) -> n.endsWith(".zip"));
+        if (oldZips != null && oldZips.length > 2) {
+            Arrays.sort(oldZips);
+            for (int i = 0; i < oldZips.length - 2; ++i) {
+                //noinspection ResultOfMethodCallIgnored
+                oldZips[i].delete();
+            }
+        }
+
+        Report latestCrash = collect(context, dataRoot);
+        String version = "?";
+        long versionCode = 0;
+        try {
+            PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            version = info.versionName;
+            versionCode = info.getLongVersionCode();
+        } catch (Exception ignored) {
+        }
+
+        StringBuilder summary = new StringBuilder();
+        summary.append("Liberty Recompiled Android - Diagnostics\n");
+        summary.append("version: ").append(version).append(" (").append(versionCode).append(")\n");
+        summary.append("time: ").append(new Date()).append('\n');
+        summary.append("device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL)
+                .append(" (").append(Build.DEVICE).append(", hardware=").append(Build.HARDWARE)
+                .append(")\n");
+        if (Build.VERSION.SDK_INT >= 31) {
+            summary.append("soc: ").append(Build.SOC_MANUFACTURER).append(' ')
+                    .append(Build.SOC_MODEL).append('\n');
+        }
+        summary.append("android: ").append(Build.VERSION.RELEASE).append(" (API ")
+                .append(Build.VERSION.SDK_INT).append(")\n");
+        summary.append("abis: ").append(String.join(", ", Build.SUPPORTED_ABIS)).append('\n');
+        String gpu = read(new File("/sys/class/kgsl/kgsl-3d0/gpu_model")).trim();
+        if (!gpu.isEmpty()) summary.append("kgsl_gpu: ").append(gpu).append('\n');
+        if (extraNote != null && !extraNote.isEmpty()) {
+            summary.append('\n').append(extraNote).append('\n');
+        }
+        String lastLaunch = read(new File(dataRoot, "last_launch.txt"));
+        if (!lastLaunch.isEmpty()) {
+            summary.append("\n---- last_launch.txt ----\n").append(lastLaunch).append('\n');
+        }
+        String headline = latestCrash != null ? latestCrash.headline : "Diagnostic bundle";
+
+        String modelTag = Build.MODEL.replaceAll("[^A-Za-z0-9._-]+", "_");
+        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date());
+        File zipFile = new File(outDir, "LibertyRecomp-logs-" + modelTag + "-" + stamp + ".zip");
+
+        try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
+            addTextEntry(zos, "summary.txt", summary.toString());
+            addFileIfPresent(zos, new File(dataRoot, "last_launch.txt"), "last_launch.txt", 256 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, "driver.txt"), "driver.txt", 32 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, "args.txt"), "args.txt", 64 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, "env.txt"), "env.txt", 32 * 1024);
+
+            File[] crashes = directory(dataRoot).listFiles(
+                    (d, n) -> n.startsWith("crash-") && n.endsWith(".txt"));
+            if (crashes != null && crashes.length > 0) {
+                Arrays.sort(crashes);
+                int from = Math.max(0, crashes.length - 3);
+                for (int i = from; i < crashes.length; ++i) {
+                    addFileIfPresent(zos, crashes[i], "crash_reports/" + crashes[i].getName(),
+                            512 * 1024);
+                }
+                String newestBase = crashes[crashes.length - 1].getName().replace(".txt", "");
+                addFileIfPresent(zos, new File(directory(dataRoot), newestBase + ".tombstone.pb"),
+                        "crash_reports/" + newestBase + ".tombstone.pb", 2 * 1024 * 1024);
+            }
+
+            addNewestMatchingFiles(zos, DebugLog.directory(dataRoot), "debug_logs/", 2,
+                    2 * 1024 * 1024, null);
+            addNewestMatchingFiles(zos, new File(dataRoot, "LibertyRecomp/logs"),
+                    "runtime_logs/", 2, 1024 * 1024, null);
+            addNewestMatchingFiles(zos, new File(dataRoot, "Liberty Recompiled/logs"),
+                    "runtime_logs/", 2, 1024 * 1024, null);
+            addFileIfPresent(zos, new File(dataRoot, "LibertyRecomp/Diagnostics/native-performance-latest.log"),
+                    "Diagnostics/native-performance-latest.log", 1024 * 1024);
+        }
+        return new DiagnosticBundle(zipFile, summary.toString(), headline);
+    }
+
+    private static void addTextEntry(ZipOutputStream zos, String name, String content) throws IOException {
+        zos.putNextEntry(new ZipEntry(name));
+        zos.write(content.getBytes(StandardCharsets.UTF_8));
+        zos.closeEntry();
+    }
+
+    private static void addFileIfPresent(ZipOutputStream zos, File file, String entryName, int tailCap)
+            throws IOException {
+        if (!file.isFile() || file.length() == 0) return;
+        zos.putNextEntry(new ZipEntry(entryName));
+        if (file.length() <= tailCap) {
+            try (InputStream in = new FileInputStream(file)) {
+                byte[] buf = new byte[32 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) zos.write(buf, 0, n);
+            }
+        } else {
+            byte[] header = ("[truncated to last " + (tailCap / 1024) + " KB]\n")
+                    .getBytes(StandardCharsets.UTF_8);
+            zos.write(header);
+            try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
+                raf.seek(file.length() - tailCap);
+                byte[] buf = new byte[32 * 1024];
+                int n;
+                while ((n = raf.read(buf)) > 0) zos.write(buf, 0, n);
+            }
+        }
+        zos.closeEntry();
+    }
+
+    private static void addNewestMatchingFiles(ZipOutputStream zos, File dir, String prefix,
+                                               int count, int tailCap, String suffix) throws IOException {
+        File[] files = dir.listFiles(f -> f.isFile() && (suffix == null || f.getName().endsWith(suffix)));
+        if (files == null || files.length == 0) return;
+        Arrays.sort(files, (a, b) -> Long.compare(a.lastModified(), b.lastModified()));
+        int from = Math.max(0, files.length - count);
+        for (int i = from; i < files.length; ++i) {
+            addFileIfPresent(zos, files[i], prefix + files[i].getName(), tailCap);
+        }
+    }
+
     private static String newestRuntimeLog(File dataRoot) {
-        File[] logs = new File(dataRoot, "Liberty Recompiled/logs").listFiles(File::isFile);
-        if (logs == null || logs.length == 0) return "";
-        File newest = logs[0];
-        for (File log : logs) if (log.lastModified() > newest.lastModified()) newest = log;
+        List<File> candidates = new ArrayList<>();
+        for (String sub : new String[] {
+                "LibertyRecomp/logs", "Liberty Recompiled/logs", "LibertyRecomp/Diagnostics"}) {
+            File[] logs = new File(dataRoot, sub).listFiles(
+                    f -> f.isFile() && f.getName().endsWith(".log"));
+            if (logs != null) Collections.addAll(candidates, logs);
+        }
+        if (candidates.isEmpty()) return "";
+        File newest = candidates.get(0);
+        for (File log : candidates) if (log.lastModified() > newest.lastModified()) newest = log;
         String text = read(newest);
         String[] lines = text.split("\n");
         int from = Math.max(0, lines.length - 80);

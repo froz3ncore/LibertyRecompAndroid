@@ -18,6 +18,7 @@ captures/
 # Staged by scripts/build_native.sh and scripts/build_driver_proxy.sh
 app/src/main/jniLibs/
 app/src/main/assets/Resources/
+app/src/main/assets/bundled_update/
 logs/
 
 # The root .gitignore drops every jar (and every scripts/ directory, which is

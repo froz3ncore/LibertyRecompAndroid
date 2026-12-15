@@ -82,6 +82,12 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_ZH_MENU = "zh_menu_preview";
     /** Full Chinese pack (opt-in, off by default); USA RPF/XEX stay intact. */
     static final String EXTRA_ZH_FULL = "zh_full";
+    static final String EXTRA_TRAINER = "single_player_trainer";
+    static native int nativeTrainerSubmit(int action, int arg0, int arg1);
+    static native int nativeTrainerStatus();
+    static native int[] nativeTrainerState();
+    static native void nativeTrainerSetMenuOpen(boolean open);
+    private TrainerOverlay mTrainer;
     static final String LAUNCHER_SETTINGS_MARKER = "# LibertyRecomp launcher graphics settings";
     /** Launcher "Performance test settings": no sun shadow map. */
     static final String EXTRA_SHADOWS_OFF = "perf_shadows_off";
@@ -118,6 +124,39 @@ public class LibertyActivity extends SDLActivity {
                     + (supported ? "on" : "not supported by this device"));
         }
         setupOsd();
+        if (intent != null && intent.getBooleanExtra(EXTRA_TRAINER, false)) {
+            mTrainer = new TrainerOverlay(this);
+            addContentView(mTrainer, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+    }
+
+    @Override
+    protected void onPause() {
+        if (mTrainer != null) mTrainer.close();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        if (mTrainer != null) mTrainer.destroy();
+        super.onDestroy();
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        if (mTrainer != null && mTrainer.isMenuOpen()) {
+            int code = event.getKeyCode();
+            if (code == android.view.KeyEvent.KEYCODE_BACK
+                    || code == android.view.KeyEvent.KEYCODE_ESCAPE
+                    || code == android.view.KeyEvent.KEYCODE_BUTTON_B) {
+                if (event.getAction() == android.view.KeyEvent.ACTION_UP) {
+                    mTrainer.close();
+                }
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
     }
 
     // ---------------------------------------------------------------------
@@ -620,7 +659,7 @@ public class LibertyActivity extends SDLActivity {
             arguments.add("--diagnostics_categories=logging,native-profiler");
         }
         if (mDebugLog) mDebugLogFile = DebugLog.start(dataRoot);
-        addInstallSources(new File(dataRoot, "install"), arguments);
+        addInstallSources(this, new File(dataRoot, "install"), arguments);
         for (int i = arguments.size() - 1; i >= 0; --i) {
             String argument = arguments.get(i);
             if (!argument.startsWith(SURFACE_ARGUMENT)) continue;
@@ -644,11 +683,22 @@ public class LibertyActivity extends SDLActivity {
                     + driver.substring(DriverBridge.CUSTOM_PREFIX.length()).trim();
         } else if (lower.equals(DriverBridge.SYSTEM)) {
             mDriverMode = DriverBridge.SYSTEM;
-        } else if (!lower.isEmpty() && !lower.equals(DriverBridge.TURNIP)) {
+        } else if (lower.isEmpty()) {
+            mDriverMode = isSystemPreferredDevice() ? DriverBridge.SYSTEM : DriverBridge.TURNIP;
+        } else if (!lower.equals(DriverBridge.TURNIP)) {
             Log.w(TAG, "unknown driver.txt value \"" + driver + "\", using Turnip");
         }
         Log.i(TAG, "data=" + dataRoot + " resources=" + resources
                 + " args=" + mArguments.length + " driver=" + mDriverMode);
+    }
+
+    /** Adreno 8xx or non-Adreno GPUs prefer the device's system Vulkan driver by default. */
+    static boolean isSystemPreferredDevice() {
+        if (!new File("/dev/kgsl-3d0").exists() && !new File("/sys/class/kgsl").exists()) {
+            return true;
+        }
+        String gpu = readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
+        return gpu != null && java.util.regex.Pattern.compile("Adreno.*?8\\d\\d").matcher(gpu).find();
     }
 
     /**
@@ -684,7 +734,7 @@ public class LibertyActivity extends SDLActivity {
      * storage permission): the first *.iso is the disc, any other file the
      * title update. Explicit --install_* lines in args.txt win.
      */
-    private static void addInstallSources(File dir, List<String> arguments) {
+    private static void addInstallSources(Context context, File dir, List<String> arguments) {
         if (!dir.isDirectory() && !dir.mkdirs()) {
             return;
         }
@@ -708,6 +758,9 @@ public class LibertyActivity extends SDLActivity {
             } else if (update == null || file.length() > update.length()) {
                 update = file;
             }
+        }
+        if (disc != null && update == null) {
+            update = Installer.syncBundledUpdate(context);
         }
         if (disc != null) {
             arguments.add("--install_game_source=" + disc.getAbsolutePath());

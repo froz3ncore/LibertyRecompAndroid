@@ -36,8 +36,18 @@ struct Result {
   std::string error;
 };
 
+struct AnySourceInspection {
+  std::string role;
+  std::string container;
+  bool supported = false;
+  std::string summary;
+  std::string diagnostics;
+  uint64_t size_bytes = 0;
+};
+
 bool IsInstallReady(const std::filesystem::path& game_root, std::string* reason = nullptr);
 bool IsEpisodeReady(const std::filesystem::path& marketplace_root, Episode episode);
+AnySourceInspection InspectAnySource(const std::filesystem::path& path);
 Result VerifyInstall(const std::filesystem::path& game_root,
                      const std::filesystem::path& marketplace_root);
 Result Install(const Selection& selection, const std::filesystem::path& install_root,

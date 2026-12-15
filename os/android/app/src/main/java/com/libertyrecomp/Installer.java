@@ -6,6 +6,8 @@ import android.content.ContentUris;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.pm.PackageInfo;
+import android.content.res.AssetManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Build;
@@ -19,6 +21,11 @@ import android.util.Log;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 
 /**
  * The game installer for the launcher: the same native code as the in-game
@@ -43,6 +50,42 @@ final class Installer {
         }
     }
 
+    /** Universal inspection result for base ISO, TU8, TLAD, TBoGT, archives, or GOD chunks. */
+    static final class SourceCheck {
+        final String role;
+        final String container;
+        final boolean supported;
+        final long sizeBytes;
+        final String summary;
+        final String diagnostics;
+
+        SourceCheck(String role, String container, boolean supported, long sizeBytes,
+                    String summary, String diagnostics) {
+            this.role = role;
+            this.container = container;
+            this.supported = supported;
+            this.sizeBytes = sizeBytes;
+            this.summary = summary;
+            this.diagnostics = diagnostics;
+        }
+    }
+
+    /** Installed status of the base game and optional episodes. */
+    static final class InstallSummary {
+        final boolean gameReady;
+        final String gameReason;
+        final boolean tladReady;
+        final boolean tbogtReady;
+
+        InstallSummary(boolean gameReady, String gameReason, boolean tladReady, boolean tbogtReady) {
+            this.gameReady = gameReady;
+            this.gameReason = gameReason;
+            this.tladReady = tladReady;
+            this.tbogtReady = tbogtReady;
+        }
+    }
+
+    private static final String BUNDLED_UPDATE_ASSET_DIR = "bundled_update";
     private static boolean sLoaded;
     private static String sLoadError;
 
@@ -54,7 +97,9 @@ final class Installer {
     private Installer() {}
 
     static native String nativeInspect(String path);
+    static native String nativeInspectAny(String path);
     static native String nativeInstallState(String gameRoot);
+    static native String nativeInstallSummary(String installRoot);
     static native String nativeInstall(String game, String update, String tlad, String tbogt,
                                        String installRoot);
     static native long[] nativeProgress();
@@ -94,6 +139,24 @@ final class Installer {
         return reason == null || reason.isEmpty() ? null : reason;
     }
 
+    static InstallSummary installSummary(File dataRoot) {
+        try {
+            JSONObject json = new JSONObject(
+                    nativeInstallSummary(installRoot(dataRoot).getAbsolutePath()));
+            return new InstallSummary(
+                    json.optBoolean("gameReady"),
+                    json.optString("gameReason"),
+                    json.optBoolean("tladReady"),
+                    json.optBoolean("tbogtReady"));
+        } catch (Exception e) {
+            String reason = installState(dataRoot);
+            File dlcDir = new File(installRoot(dataRoot), "dlc");
+            return new InstallSummary(reason == null, reason != null ? reason : "",
+                    new File(dlcDir, "TLAD/setup2.xml").isFile(),
+                    new File(dlcDir, "TBOGT/setup2.xml").isFile());
+        }
+    }
+
     static Inspection inspect(String path) {
         try {
             JSONObject json = new JSONObject(nativeInspect(path));
@@ -101,6 +164,75 @@ final class Installer {
                     json.optString("diagnostics"));
         } catch (Exception e) {
             return new Inspection(false, "The source could not be checked: " + e.getMessage(), "");
+        }
+    }
+
+    static SourceCheck inspectAny(String path) {
+        try {
+            JSONObject json = new JSONObject(nativeInspectAny(path));
+            return new SourceCheck(
+                    json.optString("role", "invalid"),
+                    json.optString("container", ""),
+                    json.optBoolean("supported", false),
+                    json.optLong("sizeBytes", 0),
+                    json.optString("summary", ""),
+                    json.optString("diagnostics", ""));
+        } catch (UnsatisfiedLinkError e) {
+            Inspection fallback = inspect(path);
+            return new SourceCheck(fallback.supported ? "base" : "invalid", "",
+                    fallback.supported, 0, fallback.summary, fallback.diagnostics);
+        } catch (Exception e) {
+            return new SourceCheck("invalid", "", false, 0,
+                    "The source could not be checked: " + e.getMessage(), "");
+        }
+    }
+
+    /**
+     * Extracts an optional Title Update bundled in {@code assets/bundled_update/}
+     * into app-private files dir so local test builds only need base ISO + DLCs.
+     */
+    static synchronized File syncBundledUpdate(Context context) {
+        try {
+            AssetManager assets = context.getAssets();
+            String[] names = assets.list(BUNDLED_UPDATE_ASSET_DIR);
+            if (names == null || names.length == 0) return null;
+            String chosen = null;
+            for (String n : names) {
+                if (n != null && !n.startsWith(".")) {
+                    chosen = n;
+                    break;
+                }
+            }
+            if (chosen == null) return null;
+            File dir = new File(context.getFilesDir(), BUNDLED_UPDATE_ASSET_DIR);
+            if (!dir.isDirectory() && !dir.mkdirs()) return null;
+            File out = new File(dir, chosen);
+            File stampFile = new File(dir, ".stamp");
+            String stamp = "local";
+            try {
+                PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+                stamp = info.getLongVersionCode() + ":" + info.lastUpdateTime + ":" + chosen;
+            } catch (Exception ignored) {
+            }
+            if (out.isFile() && out.length() > 0 && stampFile.isFile()) {
+                byte[] existing = java.nio.file.Files.readAllBytes(stampFile.toPath());
+                if (stamp.equals(new String(existing, StandardCharsets.UTF_8).trim())) {
+                    return out;
+                }
+            }
+            try (InputStream in = assets.open(BUNDLED_UPDATE_ASSET_DIR + "/" + chosen);
+                 OutputStream fos = new FileOutputStream(out)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) fos.write(buf, 0, n);
+            }
+            try (OutputStream fos = new FileOutputStream(stampFile)) {
+                fos.write(stamp.getBytes(StandardCharsets.UTF_8));
+            }
+            return out;
+        } catch (IOException | RuntimeException e) {
+            Log.w(TAG, "syncBundledUpdate skipped", e);
+            return null;
         }
     }
 
@@ -224,9 +356,42 @@ final class Installer {
                     }
                 }
             }
-            return dataColumn(context, uri);
+            String dataPath = dataColumn(context, uri);
+            if (dataPath != null) return dataPath;
+            String rawPath = uri.getPath();
+            if (rawPath != null) {
+                for (String prefix : new String[] {"/root", "/external_files"}) {
+                    if (rawPath.startsWith(prefix + "/")) {
+                        String candidate = rawPath.substring(prefix.length());
+                        if (new File(candidate).exists()) return candidate;
+                    }
+                }
+                if (rawPath.startsWith("/storage/") && new File(rawPath).exists()) return rawPath;
+            }
+            return null;
         } catch (Exception e) {
             Log.w(TAG, "no path for " + uri, e);
+            return null;
+        }
+    }
+
+    /** Resolves an ACTION_OPEN_DOCUMENT_TREE URI into a directory path, or null. */
+    static String pathFromTreeUri(Uri treeUri) {
+        if (treeUri == null) return null;
+        try {
+            String id = DocumentsContract.getTreeDocumentId(treeUri);
+            if (id == null) return null;
+            if (id.startsWith("raw:")) return id.substring(4);
+            int colon = id.indexOf(':');
+            String volume = colon < 0 ? id : id.substring(0, colon);
+            String relative = colon < 0 ? "" : id.substring(colon + 1);
+            File base = "primary".equalsIgnoreCase(volume)
+                    ? Environment.getExternalStorageDirectory()
+                    : new File("/storage/" + volume);
+            File resolved = relative.isEmpty() ? base : new File(base, relative);
+            return resolved.isDirectory() ? resolved.getAbsolutePath() : null;
+        } catch (Exception e) {
+            Log.w(TAG, "no folder path for " + treeUri, e);
             return null;
         }
     }

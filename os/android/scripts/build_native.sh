@@ -104,7 +104,11 @@ NM_OUT="$(mktemp)"
 python "$(cygpath -m "$DIRECT_CALLS")" check "$(cygpath -m "$NM_OUT")" || {
   echo "!! run: direct_calls.py hooks <llvm-nm libmain.so> && direct_calls.py apply, then rebuild"; exit 1; }
 rm -f "$NM_OUT"
-for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf; do
+for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf \
+    Java_com_libertyrecomp_LibertyActivity_nativeTrainerSubmit \
+    Java_com_libertyrecomp_LibertyActivity_nativeTrainerStatus \
+    Java_com_libertyrecomp_LibertyActivity_nativeTrainerState \
+    Java_com_libertyrecomp_LibertyActivity_nativeTrainerSetMenuOpen; do
   "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E " $symbol$" >/dev/null || {
     echo "!! $symbol is not exported from libmain.so"; exit 1; }
 done

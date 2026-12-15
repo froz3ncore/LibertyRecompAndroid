@@ -2,6 +2,9 @@ package com.libertyrecomp;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
@@ -13,6 +16,7 @@ import android.graphics.drawable.StateListDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
@@ -22,12 +26,11 @@ import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.Button;
-import android.app.AlertDialog;
 import android.view.WindowManager;
+import android.widget.Button;
 import android.widget.ImageView;
-import android.widget.ProgressBar;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.RadioButton;
 import android.widget.RadioGroup;
 import android.widget.ScrollView;
@@ -47,8 +50,12 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
@@ -76,6 +83,8 @@ public class LauncherActivity extends Activity {
 
     /** Requests for the four installation sources: REQUEST_SOURCE + row index. */
     private static final int REQUEST_SOURCE = 10;
+    /** Requests for folder selection per source: REQUEST_SOURCE_TREE + row index. */
+    private static final int REQUEST_SOURCE_TREE = 20;
     private static final int SOURCE_GAME = 0;
     private static final int SOURCE_UPDATE = 1;
     private static final int SOURCE_TLAD = 2;
@@ -91,10 +100,10 @@ public class LauncherActivity extends Activity {
 
     private static String[] sourceLabels() {
         return new String[] {
-                tr("本体游戏（光盘镜像 .iso）", "Base game (disc image .iso)"),
-                tr("Title Update 8（升级补丁）", "Title Update 8"),
-                tr("失落与诅咒 TLAD（可选 DLC）", "The Lost and Damned (optional)"),
-                tr("夜生活之曲 TBoGT（可选 DLC）", "The Ballad of Gay Tony (optional)")
+                tr("1. 本体游戏（美版 .iso / 文件夹）", "1. Base game (USA .iso / folder)"),
+                tr("2. Title Update 8（0.0.8.5 补丁）", "2. Title Update 8 (0.0.8.5)"),
+                tr("3. 失落与诅咒 TLAD（DLC 文件）", "3. The Lost and Damned (TLAD DLC)"),
+                tr("4. 夜生活之曲 TBoGT（DLC 文件）", "4. The Ballad of Gay Tony (TBoGT DLC)")
         };
     }
 
@@ -125,8 +134,11 @@ public class LauncherActivity extends Activity {
         hideSystemBars();
         mPlay.requestFocus();
         new Thread(() -> {
+            File bundledTu8 = Installer.syncBundledUpdate(this);
             boolean loaded = Installer.load(this);
             mMain.post(() -> {
+                mBundledUpdatePath = bundledTu8 != null && bundledTu8.isFile()
+                        ? bundledTu8.getAbsolutePath() : null;
                 mInstallerReady = loaded;
                 refreshInstall();
             });
@@ -171,35 +183,70 @@ public class LauncherActivity extends Activity {
         return false;
     }
 
-    /** A small GitHub mark and the author's name, opening the project page. */
+    /** Project repository provenance, authors, translation group, and Android adapters. */
     private View buildGithubFooter() {
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER);
-        row.setPadding(dp(8), dp(4), dp(8), dp(4));
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(10), dp(12), dp(10));
+        box.setBackground(rounded(color(R.color.picker_card), dp(10)));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
         ImageView mark = new ImageView(this);
         mark.setImageResource(R.drawable.ic_github);
-        row.addView(mark, new LinearLayout.LayoutParams(dp(16), dp(16)));
-        TextView name = text("vaduur", 13, R.color.picker_muted);
-        LinearLayout.LayoutParams nameParams = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        nameParams.leftMargin = dp(6);
-        row.addView(name, nameParams);
-        row.setFocusable(true);
-        row.setBackground(focusBackground(Color.TRANSPARENT));
-        row.setOnClickListener(v -> {
-            try {
-                startActivity(new Intent(Intent.ACTION_VIEW,
-                        Uri.parse("https://github.com/vaduur/LibertyRecompAndroid")));
-            } catch (Exception e) {
-                toast("github.com/vaduur/LibertyRecompAndroid");
-            }
-        });
-        LinearLayout wrapper = new LinearLayout(this);
-        wrapper.setGravity(Gravity.CENTER);
-        wrapper.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT));
-        return wrapper;
+        header.addView(mark, new LinearLayout.LayoutParams(dp(15), dp(15)));
+        TextView heading = text(tr("项目仓库与鸣谢", "Repository & Credits"), 13, R.color.picker_text);
+        heading.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        hp.leftMargin = dp(6);
+        header.addView(heading, hp);
+        TextView linkHint = text("GitHub ↗", 11, R.color.picker_muted);
+        header.addView(linkHint);
+        box.addView(header);
+
+        TextView credits = text(tr(
+                "仓库来源：froz3ncore/LibertyRecompAndroid（Fork 自 vaduur/LibertyRecompAndroid · 原项目 OZORDI/LibertyRecomp）\n"
+                        + "作者与维护：vaduur（上游移植）· froz3ncore / adrianluora（本测试分支）\n"
+                        + "汉化组：GTA4 无名汉化组   ·   汉化修缮：一串猫（Xbox 360 版）\n"
+                        + "汉化注入与修改器适配：本分支（中文渲染注入、高通音频与内置修改器）",
+                "Repo: froz3ncore/LibertyRecompAndroid (fork of vaduur/LibertyRecompAndroid · upstream OZORDI/LibertyRecomp)\n"
+                        + "Authors: vaduur (upstream) · froz3ncore / adrianluora (this fork)\n"
+                        + "Translation: GTA4 Wuming Team · X360 revision: YiChuanMao\n"
+                        + "Android localization & trainer adapter: this fork"),
+                11, R.color.picker_muted);
+        box.addView(credits, matchWrap(dp(6)));
+
+        box.setFocusable(true);
+        box.setOnClickListener(v -> showCreditsDialog());
+        return box;
+    }
+
+    private void showCreditsDialog() {
+        String[] labels = {
+                "froz3ncore/LibertyRecompAndroid",
+                "vaduur/LibertyRecompAndroid（上游）",
+                "OZORDI/LibertyRecomp（核心）",
+                "一串猫（Bilibili 汉化修缮主页）"
+        };
+        String[] urls = {
+                "https://github.com/froz3ncore/LibertyRecompAndroid",
+                "https://github.com/vaduur/LibertyRecompAndroid",
+                "https://github.com/OZORDI/LibertyRecomp",
+                "https://space.bilibili.com/147160348"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle(tr("项目来源与鸣谢", "Repository & Credits"))
+                .setItems(labels, (d, which) -> {
+                    try {
+                        startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(urls[which])));
+                    } catch (Exception e) {
+                        toast(urls[which]);
+                    }
+                })
+                .setNegativeButton(tr("关闭", "Close"), null)
+                .show();
     }
 
     @Override
@@ -278,6 +325,12 @@ public class LauncherActivity extends Activity {
         debugParams.topMargin = dp(10);
         left.addView(debugPlay, debugParams);
 
+        Button shareLogs = button(tr("一键分享错误日志", "Share error & debug logs"), false);
+        shareLogs.setOnClickListener(v -> shareDiagnostics());
+        LinearLayout.LayoutParams shareLogsParams = new LinearLayout.LayoutParams(dp(260), dp(44));
+        shareLogsParams.topMargin = dp(8);
+        left.addView(shareLogs, shareLogsParams);
+
         Button graphics = button(tr("画面与运行设置", "Graphics & tuning settings"), false);
         graphics.setOnClickListener(v -> showGraphicsSettings());
         LinearLayout.LayoutParams graphicsParams = new LinearLayout.LayoutParams(dp(260), dp(44));
@@ -331,6 +384,11 @@ public class LauncherActivity extends Activity {
         mDrivers = new RadioGroup(this);
         mDrivers.setOnCheckedChangeListener((group, id) -> onDriverChecked(id));
         right.addView(mDrivers, matchWrap(dp(8)));
+
+        mDriverAdvice = text("", 12, R.color.picker_text);
+        mDriverAdvice.setPadding(dp(10), dp(8), dp(10), dp(8));
+        mDriverAdvice.setBackground(rounded(color(R.color.picker_bg), dp(8)));
+        right.addView(mDriverAdvice, matchWrap(dp(6)));
 
         mDriverNote = text("", 12, R.color.picker_muted);
         right.addView(mDriverNote, matchWrap(dp(6)));
@@ -389,23 +447,36 @@ public class LauncherActivity extends Activity {
     private void refreshStatus() {
         File game = new File(mDataRoot, "LibertyRecomp/game");
         String[] installed = game.list();
-        // The installer's own check once it is loaded; before that, a quick look.
-        boolean installedNow = mInstallerReady ? mInstalled
+        boolean installedNow = mInstallerReady
+                ? (mInstallSummary != null ? mInstallSummary.gameReady : mInstalled)
                 : installed != null && installed.length > 0;
         if (installedNow) {
-            mStatus.setText(tr("游戏已安装，点击 Play 开始游玩。", "Game installed. Press Play."));
+            if (mInstallSummary != null) {
+                mStatus.setText(tr(
+                        "本体已就绪（TLAD: " + (mInstallSummary.tladReady ? "已装" : "未装")
+                                + " · TBoGT: " + (mInstallSummary.tbogtReady ? "已装" : "未装")
+                                + "），点击 Play 游玩。",
+                        "Base installed (TLAD: " + (mInstallSummary.tladReady ? "yes" : "no")
+                                + " · TBoGT: " + (mInstallSummary.tbogtReady ? "yes" : "no")
+                                + "). Press Play."));
+            } else {
+                mStatus.setText(tr("游戏已安装，点击 Play 开始游玩。", "Game installed. Press Play."));
+            }
         } else {
             File[] sources = new File(mDataRoot, "install").listFiles();
             boolean disc = false;
-            boolean update = false;
+            boolean update = mBundledUpdatePath != null;
             for (File file : sources != null ? sources : new File[0]) {
                 if (!file.isFile() || file.getName().startsWith(".")) continue;
                 if (file.getName().toLowerCase(Locale.ROOT).endsWith(".iso")) disc = true;
                 else update = true;
             }
             if (disc && update) {
-                mStatus.setText(tr("已在 install/ 检测到游戏文件，请在右侧点击安装。",
-                        "Game files found in install/. Press Install on the right."));
+                mStatus.setText(tr("已检测到游戏文件，请在右侧点击开始安装。",
+                        "Game files ready. Press Install on the right."));
+            } else if (mBundledUpdatePath != null) {
+                mStatus.setText(tr("游戏尚未安装（TU8 已内置），请在右侧选择本体 ISO 与两个 DLC 后安装。",
+                        "Not installed yet (TU8 bundled). Choose Base ISO and 2 DLCs on the right."));
             } else {
                 mStatus.setText(tr("游戏尚未安装，请在右侧选择光盘镜像与 TU8 后点击安装。",
                         "Game not installed. Choose the disc image and Title Update 8 "
@@ -434,8 +505,9 @@ public class LauncherActivity extends Activity {
     private LinearLayout mCrashCard;
     private TextView mCrashText;
     private CrashReports.Report mCrash;
+    private boolean mExportingLogs;
 
-    /** A red card that says where the last crash report was saved, with Share. */
+    /** A red card that says where the last crash report was saved, with one-tap Share. */
     private View buildCrashCard() {
         mCrashCard = new LinearLayout(this);
         mCrashCard.setOrientation(LinearLayout.VERTICAL);
@@ -443,7 +515,7 @@ public class LauncherActivity extends Activity {
         android.graphics.drawable.GradientDrawable background = rounded(0x33FF5A5A, dp(10));
         background.setStroke(dp(2), 0xFFFF5A5A);
         mCrashCard.setBackground(background);
-        TextView title = text(tr("游戏崩溃 —— 已保存崩溃报告",
+        TextView title = text(tr("检测到游戏异常退出 —— 已生成崩溃报告",
                 "The game crashed - a crash report was saved"), 15, R.color.picker_text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         mCrashCard.addView(title);
@@ -451,8 +523,8 @@ public class LauncherActivity extends Activity {
         mCrashCard.addView(mCrashText, matchWrap(dp(4)));
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button share = button(tr("分享报告", "Share report"), false);
-        share.setOnClickListener(v -> shareCrash());
+        Button share = button(tr("一键分享日志包", "Share log bundle"), false);
+        share.setOnClickListener(v -> shareDiagnostics());
         actions.addView(share, new LinearLayout.LayoutParams(0, dp(44), 1f));
         Button dismiss = button(tr("忽略", "Dismiss"), false);
         dismiss.setOnClickListener(v -> {
@@ -477,28 +549,112 @@ public class LauncherActivity extends Activity {
                     mCrashCard.setVisibility(View.GONE);
                     return;
                 }
-                mCrashText.setText(report.headline + tr("\n\n已保存至 Android/data/", "\n\nSaved to Android/data/")
+                mCrashText.setText(report.headline + tr("\n\n报告位置：Android/data/", "\n\nSaved to Android/data/")
                         + getPackageName() + "/files/crash_reports/" + report.file.getName()
-                        + tr("\n可点击「分享报告」导出，或在 GitHub 提交 issue 时附上该文件。",
-                        "\nPlease attach it to an issue on GitHub (vaduur/LibertyRecompAndroid), "
-                                + "or press Share report to send it from here."));
+                        + tr("\n可点击「一键分享日志包」打包导出崩溃信息、设备驱动与运行日志发给开发者。",
+                        "\nPress Share log bundle to export the crash, device GPU, and runtime logs."));
                 mCrashCard.setVisibility(View.VISIBLE);
             });
         }, "CrashReports").start();
     }
 
-    private void shareCrash() {
-        if (mCrash == null) return;
-        String text = mCrash.text;
-        if (text.length() > 100000) text = text.substring(0, 100000) + "\n... (truncated)";
+    private void shareDiagnostics() {
+        if (mExportingLogs) {
+            toast(tr("正在打包错误日志...", "Packing error logs..."));
+            return;
+        }
+        mExportingLogs = true;
+        toast(tr("正在打包设备信息与错误日志...", "Packing diagnostics and error logs..."));
+        final String extra = buildDiagnosticNote();
+        new Thread(() -> {
+            try {
+                CrashReports.DiagnosticBundle bundle =
+                        CrashReports.exportDiagnosticsZip(this, mDataRoot, extra);
+                mMain.post(() -> {
+                    mExportingLogs = false;
+                    launchShareBundleIntent(bundle);
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "export diagnostics failed", e);
+                mMain.post(() -> {
+                    mExportingLogs = false;
+                    sharePlainFallback();
+                });
+            }
+        }, "ShareLogs").start();
+    }
+
+    private String buildDiagnosticNote() {
+        StringBuilder sb = new StringBuilder();
+        sb.append("installed_base=").append(mInstallSummary != null && mInstallSummary.gameReady);
+        if (mInstallSummary != null) {
+            sb.append(" tlad=").append(mInstallSummary.tladReady)
+                    .append(" tbogt=").append(mInstallSummary.tbogtReady);
+            if (!mInstallSummary.gameReady && !mInstallSummary.gameReason.isEmpty()) {
+                sb.append("\ninstall_reason=").append(mInstallSummary.gameReason);
+            }
+        }
+        sb.append("\nbundled_tu8=").append(mBundledUpdatePath != null);
+        return sb.toString();
+    }
+
+    private void launchShareBundleIntent(CrashReports.DiagnosticBundle bundle) {
+        Uri uri = LogShareProvider.uriFor(this, bundle.zipFile);
+        String text = bundle.summaryText;
+        if (text.length() > 8000) text = text.substring(0, 8000) + "\n... (full logs inside .zip)";
+
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("application/zip");
+        send.putExtra(Intent.EXTRA_SUBJECT, "Liberty Recompiled Logs: " + Build.MODEL + " - " + bundle.headline);
+        send.putExtra(Intent.EXTRA_TEXT, text);
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.setClipData(ClipData.newRawUri(bundle.zipFile.getName(), uri));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivity(Intent.createChooser(send, tr("一键分享错误日志包", "Share error log bundle")));
+        } catch (Exception e) {
+            showCopyLogDialog(text, bundle.zipFile.getAbsolutePath());
+        }
+    }
+
+    private void sharePlainFallback() {
+        String text = mCrash != null ? mCrash.text
+                : (versionLine() + "\n" + readFilePreview(new File(mDataRoot, "last_launch.txt")));
+        if (text.length() > 80000) text = text.substring(0, 80000) + "\n... (truncated)";
         Intent send = new Intent(Intent.ACTION_SEND);
         send.setType("text/plain");
-        send.putExtra(Intent.EXTRA_SUBJECT, "Liberty Recompiled crash report: " + mCrash.headline);
+        send.putExtra(Intent.EXTRA_SUBJECT, "Liberty Recompiled error log: " + Build.MODEL);
         send.putExtra(Intent.EXTRA_TEXT, text);
         try {
-            startActivity(Intent.createChooser(send, "Share crash report"));
+            startActivity(Intent.createChooser(send, tr("分享日志文本", "Share log text")));
         } catch (Exception e) {
-            toast("No app to share with. The report is in " + mCrash.file.getAbsolutePath());
+            showCopyLogDialog(text, new File(mDataRoot, "last_launch.txt").getAbsolutePath());
+        }
+    }
+
+    private void showCopyLogDialog(String summaryText, String path) {
+        new AlertDialog.Builder(this)
+                .setTitle(tr("未找到可用的分享应用", "No sharing app available"))
+                .setMessage(tr("日志包已保存至：\n", "Log bundle saved to:\n") + path)
+                .setPositiveButton(tr("复制摘要文本", "Copy summary"), (d, w) -> {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText("LibertyRecompLogs", summaryText));
+                        toast(tr("已复制日志摘要到剪贴板。", "Copied log summary to clipboard."));
+                    }
+                })
+                .setNegativeButton(tr("关闭", "Close"), null)
+                .show();
+    }
+
+    private static String readFilePreview(File file) {
+        if (!file.isFile()) return "";
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[16384];
+            int n = in.read(buf);
+            return n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+        } catch (IOException e) {
+            return "";
         }
     }
 
@@ -507,21 +663,31 @@ public class LauncherActivity extends Activity {
     private boolean mInstallerReady;
     private boolean mInstalled;
     private boolean mExpanded;
+    private boolean mScanning;
+    private String mBundledUpdatePath;
+    private boolean mUsingBundledUpdate;
+    private Installer.InstallSummary mInstallSummary;
     private final String[] mSources = new String[4];
+    private final Installer.SourceCheck[] mSourceChecks = new Installer.SourceCheck[4];
+    private final boolean[] mSlotInspecting = new boolean[4];
     private final TextView[] mSourceValues = new TextView[4];
-    private Installer.Inspection mInspection;
-    private boolean mInspecting;
+    private final TextView[] mSourceInspections = new TextView[4];
+    private final Button[] mChooseButtons = new Button[4];
+    private final Button[] mClearButtons = new Button[4];
+    private final View[] mSourceContainers = new View[4];
     private TextView mInstallTitle;
     private TextView mInstallNote;
-    private TextView mInspectionText;
+    private TextView mStorageNote;
     private LinearLayout mInstallBody;
     private LinearLayout mSourceRows;
     private ScrollView mRightScroll;
     private Button mExpand;
+    private Button mScanFolders;
     private Button mInstall;
     private Button mCancelInstall;
     private ProgressBar mProgress;
     private TextView mProgressText;
+    private TextView mDriverAdvice;
 
     private View buildInstallCard() {
         LinearLayout card = new LinearLayout(this);
@@ -534,6 +700,8 @@ public class LauncherActivity extends Activity {
         card.addView(mInstallTitle);
         mInstallNote = text(tr("正在检查安装状态...", "Checking the installation..."), 12, R.color.picker_muted);
         card.addView(mInstallNote, matchWrap(dp(2)));
+        mStorageNote = text("", 11, R.color.picker_muted);
+        card.addView(mStorageNote, matchWrap(dp(2)));
 
         mExpand = button(tr("重新安装或添加资料片", "Reinstall or add episodes"), false);
         mExpand.setOnClickListener(v -> {
@@ -546,31 +714,57 @@ public class LauncherActivity extends Activity {
 
         mInstallBody = new LinearLayout(this);
         mInstallBody.setOrientation(LinearLayout.VERTICAL);
+
+        mScanFolders = button(tr("一键扫描下载与 install 目录", "Auto-scan Downloads & install/"), false);
+        mScanFolders.setOnClickListener(v -> scanCommonFolders());
+        mInstallBody.addView(mScanFolders, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(44)));
+        ((LinearLayout.LayoutParams) mScanFolders.getLayoutParams()).topMargin = dp(10);
+
         mSourceRows = new LinearLayout(this);
         mSourceRows.setOrientation(LinearLayout.VERTICAL);
         mInstallBody.addView(mSourceRows, matchWrap(0));
         String[] sourceLabels = sourceLabels();
         for (int i = 0; i < sourceLabels.length; ++i) {
             final int index = i;
-            TextView label = text(sourceLabels[i], 14, R.color.picker_text);
-            mSourceRows.addView(label, matchWrap(dp(12)));
+            LinearLayout slotBox = new LinearLayout(this);
+            slotBox.setOrientation(LinearLayout.VERTICAL);
+            slotBox.setPadding(dp(10), dp(8), dp(10), dp(8));
+            slotBox.setBackground(rounded(color(R.color.picker_bg), dp(8)));
+
+            TextView label = text(sourceLabels[i], 13, R.color.picker_text);
+            label.setTypeface(Typeface.DEFAULT_BOLD);
+            slotBox.addView(label);
+
             mSourceValues[i] = text(tr("未选择", "Not selected"), 12, R.color.picker_muted);
-            mSourceRows.addView(mSourceValues[i], matchWrap(dp(2)));
-            if (i == SOURCE_GAME) {
-                mInspectionText = text("", 12, R.color.picker_muted);
-                mSourceRows.addView(mInspectionText, matchWrap(dp(2)));
-            }
+            slotBox.addView(mSourceValues[i], matchWrap(dp(2)));
+
+            mSourceInspections[i] = text("", 11, R.color.picker_muted);
+            slotBox.addView(mSourceInspections[i], matchWrap(dp(2)));
+
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            Button choose = button(tr("选择文件...", "Choose file..."), false);
+            Button choose = button(tr("选文件...", "File..."), false);
             choose.setOnClickListener(v -> chooseSource(index));
-            row.addView(choose, new LinearLayout.LayoutParams(0, dp(44), 1f));
+            row.addView(choose, new LinearLayout.LayoutParams(0, dp(40), 1f));
+            mChooseButtons[i] = choose;
+
+            Button folder = button(tr("选文件夹", "Folder"), false);
+            folder.setOnClickListener(v -> chooseSourceFolder(index));
+            LinearLayout.LayoutParams folderParams = new LinearLayout.LayoutParams(0, dp(40), 0.9f);
+            folderParams.leftMargin = dp(6);
+            row.addView(folder, folderParams);
+
             Button clear = button(tr("清除", "Clear"), false);
-            clear.setOnClickListener(v -> setSource(index, null));
-            LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(dp(100), dp(44));
-            clearParams.leftMargin = dp(10);
+            clear.setOnClickListener(v -> clearSource(index));
+            LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(dp(74), dp(40));
+            clearParams.leftMargin = dp(6);
             row.addView(clear, clearParams);
-            mSourceRows.addView(row, matchWrap(dp(6)));
+            mClearButtons[i] = clear;
+
+            slotBox.addView(row, matchWrap(dp(6)));
+            mSourceContainers[i] = slotBox;
+            mSourceRows.addView(slotBox, matchWrap(dp(8)));
         }
 
         mProgress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
@@ -595,12 +789,13 @@ public class LauncherActivity extends Activity {
         mInstallBody.addView(actions, matchWrap(dp(12)));
 
         mInstallBody.addView(text(tr(
-                "可从机身存储或 SD 卡任意位置选取文件（首次会请求文件访问权限），也可直接复制到 Android/data/"
-                        + getPackageName() + "/files/install/ 目录自动识别。",
-                "Files can be picked anywhere on the device storage or an "
-                        + "SD card (the app asks for file access once). Alternatively copy them into "
-                        + "Android/data/" + getPackageName() + "/files/install/ - they are picked up "
-                        + "automatically."), 12, R.color.picker_muted), matchWrap(dp(10)));
+                "提示：选错 TLAD / TBoGT 时会自动识别并归位。GOD 无扩展名文件若被系统选择器隐藏，"
+                        + "可用上方「一键扫描」或将头文件名改为 .bin（保留同目录 .bin.data 文件夹）。"
+                        + "\n也可直接放进 Android/data/" + getPackageName() + "/files/install/。",
+                "Tip: Swapped TLAD / TBoGT files are auto-detected into the right slot. If a file "
+                        + "picker hides extensionless GOD files, use Auto-scan above or rename the "
+                        + "44KB file to .bin next to its .bin.data folder."), 11, R.color.picker_muted),
+                matchWrap(dp(10)));
         card.addView(mInstallBody, matchWrap(0));
         return card;
     }
@@ -624,11 +819,12 @@ public class LauncherActivity extends Activity {
             return;
         }
         new Thread(() -> {
-            String reason = Installer.installState(mDataRoot);
+            Installer.InstallSummary summary = Installer.installSummary(mDataRoot);
             mMain.post(() -> {
-                mInstalled = reason == null;
+                mInstallSummary = summary;
+                mInstalled = summary.gameReady;
                 preselectFromInstallFolder();
-                updateInstallViews(reason);
+                updateInstallViews(summary.gameReady ? null : summary.gameReason);
                 refreshStatus();
             });
         }, "InstallState").start();
@@ -637,39 +833,111 @@ public class LauncherActivity extends Activity {
     private void updateInstallViews(String reason) {
         boolean running = Installer.running();
         mInstallTitle.setText(mInstalled ? tr("游戏已安装", "Game installed") : tr("安装游戏", "Install the game"));
-        mInstallNote.setText(mInstalled
-                ? tr("GTA IV（含 Title Update 8）已就绪，可随时开始游玩。",
-                        "GTA IV with Title Update 8 is installed and ready.")
-                : tr("需要美版光盘镜像与 Title Update 8（0.0.8.5）。",
-                        "You need your own USA disc image and Title Update 8 (0.0.8.5).")
-                        + (reason != null && !reason.equals("not installed")
-                        && new File(Installer.installRoot(mDataRoot), "game").exists()
-                        ? tr("\n当前安装状态：", "\nCurrent installation: ") + reason : ""));
+        if (mInstalled && mInstallSummary != null) {
+            mInstallNote.setText(tr(
+                    "已安装：GTA IV 本体 ✓  ·  失落与诅咒 TLAD "
+                            + (mInstallSummary.tladReady ? "✓" : "✗")
+                            + "  ·  夜生活之曲 TBoGT "
+                            + (mInstallSummary.tbogtReady ? "✓" : "✗")
+                            + "\n如需补装或重装 DLC，可点下方按钮展开。",
+                    "Installed: Base ✓ · TLAD "
+                            + (mInstallSummary.tladReady ? "✓" : "✗")
+                            + " · TBoGT "
+                            + (mInstallSummary.tbogtReady ? "✓" : "✗")));
+        } else if (mBundledUpdatePath != null) {
+            mInstallNote.setText(tr(
+                    "只需要准备：美版 GTA IV 本体 ISO 与两个 DLC 文件（TU8 补丁已内置于安装包）。",
+                    "Only Base USA ISO + 2 DLC files needed (Title Update 8 is bundled).")
+                    + (reason != null && !reason.equals("not installed")
+                    && new File(Installer.installRoot(mDataRoot), "game").exists()
+                    ? tr("\n当前安装状态：", "\nCurrent installation: ") + reason : ""));
+        } else {
+            mInstallNote.setText(tr("需要美版光盘镜像与 Title Update 8（0.0.8.5）。",
+                    "You need your own USA disc image and Title Update 8 (0.0.8.5).")
+                    + (reason != null && !reason.equals("not installed")
+                    && new File(Installer.installRoot(mDataRoot), "game").exists()
+                    ? tr("\n当前安装状态：", "\nCurrent installation: ") + reason : ""));
+        }
+
+        long freeBytes = mDataRoot != null ? mDataRoot.getUsableSpace() : 0;
+        if (freeBytes > 0) {
+            boolean low = !mInstalled && freeBytes < 8L * 1024 * 1024 * 1024;
+            mStorageNote.setText(tr("可用存储空间：", "Free storage: ") + formatSize(freeBytes)
+                    + (low ? tr("（建议保留至少 8 GB 用于解包本体）", " (recommend >= 8 GB free)") : ""));
+            mStorageNote.setTextColor(low ? 0xFFFFC840 : color(R.color.picker_muted));
+        }
+
         boolean showBody = !mInstalled || mExpanded || running;
         mExpand.setVisibility(showBody ? View.GONE : View.VISIBLE);
         mInstallBody.setVisibility(showBody ? View.VISIBLE : View.GONE);
+        mScanFolders.setEnabled(!running && !mScanning);
+        mScanFolders.setText(mScanning
+                ? tr("正在扫描设备目录...", "Scanning folders...")
+                : tr("一键扫描下载与 install 目录", "Auto-scan Downloads & install/"));
+
         for (int i = 0; i < mSources.length; ++i) {
-            mSourceValues[i].setText(mSources[i] != null ? mSources[i] : tr("未选择", "Not selected"));
+            boolean hideUpdateRow = i == SOURCE_UPDATE && mUsingBundledUpdate && mBundledUpdatePath != null;
+            if (hideUpdateRow) {
+                mSourceValues[i].setText(tr("已内置 Title Update 8（0.0.8.5 · 无需另选）",
+                        "Bundled Title Update 8 (0.0.8.5 · Ready)"));
+                mSourceValues[i].setTextColor(0xFF5AE673);
+                mSourceInspections[i].setText(tr("点击「更换」可改用外部 TU8 文件",
+                        "Tap File... if you want an external TU8"));
+                mSourceInspections[i].setTextColor(color(R.color.picker_muted));
+                mChooseButtons[i].setText(tr("更换...", "Replace..."));
+                mClearButtons[i].setVisibility(View.GONE);
+            } else {
+                mChooseButtons[i].setText(tr("选文件...", "File..."));
+                mClearButtons[i].setVisibility(View.VISIBLE);
+                String path = mSources[i];
+                mSourceValues[i].setText(path != null ? displayPathWithSize(path) : tr("未选择", "Not selected"));
+                mSourceValues[i].setTextColor(color(path != null ? R.color.picker_text : R.color.picker_muted));
+                if (mSlotInspecting[i]) {
+                    mSourceInspections[i].setText(tr("正在详细校验文件内容...", "Inspecting source..."));
+                    mSourceInspections[i].setTextColor(0xFFFFC840);
+                } else if (mSourceChecks[i] != null && path != null) {
+                    Installer.SourceCheck sc = mSourceChecks[i];
+                    boolean roleMatches = slotAcceptsRole(i, sc.role) && sc.supported;
+                    String prefix = roleMatches ? "✓ " : "✗ ";
+                    String container = sc.container.isEmpty() ? "" : ("[" + sc.container + "] ");
+                    mSourceInspections[i].setText(prefix + container + sc.summary);
+                    mSourceInspections[i].setTextColor(roleMatches ? 0xFF5AE673 : 0xFFFF5A5A);
+                } else {
+                    mSourceInspections[i].setText("");
+                }
+            }
         }
-        if (mInspecting) {
-            mInspectionText.setText(tr("正在校验光盘镜像...", "Checking the disc image..."));
-            mInspectionText.setTextColor(0xFFFFC840);
-        } else if (mInspection != null && mSources[SOURCE_GAME] != null) {
-            mInspectionText.setText(mInspection.summary);
-            mInspectionText.setTextColor(mInspection.supported ? 0xFF5AE673 : 0xFFFF5A5A);
-        } else {
-            mInspectionText.setText("");
-        }
-        boolean gameReady = mSources[SOURCE_GAME] != null && mInspection != null
-                && mInspection.supported && mSources[SOURCE_UPDATE] != null;
+
+        boolean anyInspecting = false;
+        for (boolean inspecting : mSlotInspecting) anyInspecting |= inspecting;
+        boolean baseValid = mSources[SOURCE_GAME] != null && mSourceChecks[SOURCE_GAME] != null
+                && mSourceChecks[SOURCE_GAME].supported
+                && "base".equals(mSourceChecks[SOURCE_GAME].role);
+        boolean updateValid = mSources[SOURCE_UPDATE] != null && (mUsingBundledUpdate
+                || (mSourceChecks[SOURCE_UPDATE] != null && mSourceChecks[SOURCE_UPDATE].supported
+                && "tu8".equals(mSourceChecks[SOURCE_UPDATE].role)));
+        boolean tladValid = mSources[SOURCE_TLAD] == null || (mSourceChecks[SOURCE_TLAD] != null
+                && mSourceChecks[SOURCE_TLAD].supported
+                && ("tlad".equals(mSourceChecks[SOURCE_TLAD].role)
+                || "dlc_both".equals(mSourceChecks[SOURCE_TLAD].role)));
+        boolean tbogtValid = mSources[SOURCE_TBOGT] == null || (mSourceChecks[SOURCE_TBOGT] != null
+                && mSourceChecks[SOURCE_TBOGT].supported
+                && ("tbogt".equals(mSourceChecks[SOURCE_TBOGT].role)
+                || "dlc_both".equals(mSourceChecks[SOURCE_TBOGT].role)));
+
+        boolean gameReady = baseValid && updateValid && tladValid && tbogtValid;
+        boolean hasDlcSelected = mSources[SOURCE_TLAD] != null || mSources[SOURCE_TBOGT] != null;
         boolean episodesOnly = mInstalled && mSources[SOURCE_GAME] == null
-                && mSources[SOURCE_UPDATE] == null
-                && (mSources[SOURCE_TLAD] != null || mSources[SOURCE_TBOGT] != null);
-        boolean canInstall = !running && !mInspecting && (gameReady || episodesOnly);
+                && (!mUsingBundledUpdate ? mSources[SOURCE_UPDATE] == null : true)
+                && hasDlcSelected && tladValid && tbogtValid;
+        boolean canInstall = !running && !mScanning && !anyInspecting && (gameReady || episodesOnly);
+
         mInstall.setEnabled(canInstall);
         mInstall.setAlpha(canInstall ? 1f : 0.4f);
-        mInstall.setText(episodesOnly ? tr("安装资料片", "Install episodes") : tr("开始安装", "Install"));
+        mInstall.setText(episodesOnly ? tr("安装选中的资料片 DLC", "Install selected episodes")
+                : tr("开始安装", "Install"));
         mCancelInstall.setVisibility(running ? View.VISIBLE : View.GONE);
+        mScanFolders.setVisibility(running ? View.GONE : View.VISIBLE);
         mSourceRows.setVisibility(running ? View.GONE : View.VISIBLE);
         mInstall.setVisibility(running ? View.GONE : View.VISIBLE);
         mProgress.setVisibility(running ? View.VISIBLE : View.GONE);
@@ -677,66 +945,191 @@ public class LauncherActivity extends Activity {
         mPlay.setAlpha(mInstalled && !running ? 1f : 0.5f);
     }
 
-    /** Sources found in files/install/ fill empty rows: the first .iso and the largest other file. */
-    private void preselectFromInstallFolder() {
-        if (mSources[SOURCE_GAME] != null || mSources[SOURCE_UPDATE] != null) return;
-        File[] files = new File(mDataRoot, "install").listFiles();
-        if (files == null) return;
-        File disc = null;
-        File update = null;
-        for (File file : files) {
-            if (!file.isFile() || file.getName().startsWith(".")) continue;
-            if (file.getName().toLowerCase(Locale.ROOT).endsWith(".iso")) {
-                if (disc == null) disc = file;
-            } else if (update == null || file.length() > update.length()) {
-                update = file;
-            }
+    private static boolean slotAcceptsRole(int slot, String role) {
+        switch (slot) {
+            case SOURCE_GAME:
+                return "base".equals(role);
+            case SOURCE_UPDATE:
+                return "tu8".equals(role);
+            case SOURCE_TLAD:
+                return "tlad".equals(role) || "dlc_both".equals(role);
+            case SOURCE_TBOGT:
+                return "tbogt".equals(role) || "dlc_both".equals(role);
+            default:
+                return false;
         }
-        if (disc == null && update == null) return;
-        if (update != null) mSources[SOURCE_UPDATE] = update.getAbsolutePath();
-        if (disc != null) setSource(SOURCE_GAME, disc.getAbsolutePath());
     }
 
-    private void setSource(int index, String path) {
-        mSources[index] = path;
-        if (index == SOURCE_GAME) {
-            mInspection = null;
-            if (path != null) {
-                mInspecting = true;
-                new Thread(() -> {
-                    Installer.Inspection inspection = Installer.inspect(path);
-                    mMain.post(() -> {
-                        if (path.equals(mSources[SOURCE_GAME])) {
-                            mInspection = inspection;
-                            mInspecting = false;
-                            updateInstallViews(null);
-                        }
-                    });
-                }, "InspectSource").start();
-            } else {
-                mInspecting = false;
+    private static int preferredSlotForRole(String role) {
+        if ("base".equals(role)) return SOURCE_GAME;
+        if ("tu8".equals(role)) return SOURCE_UPDATE;
+        if ("tlad".equals(role)) return SOURCE_TLAD;
+        if ("tbogt".equals(role)) return SOURCE_TBOGT;
+        return -1;
+    }
+
+    /** Sources found in files/install/ plus optional APK-bundled TU8 fill empty rows. */
+    private void preselectFromInstallFolder() {
+        if (mBundledUpdatePath != null && mSources[SOURCE_UPDATE] == null) {
+            mSources[SOURCE_UPDATE] = mBundledUpdatePath;
+            mUsingBundledUpdate = true;
+            mSourceChecks[SOURCE_UPDATE] = new Installer.SourceCheck(
+                    "tu8", "XEXP/STFS", true, new File(mBundledUpdatePath).length(),
+                    tr("Title Update 8 (0.0.8.5) 已内置", "Title Update 8 (0.0.8.5) Bundled"), "");
+        }
+        if (mSources[SOURCE_GAME] != null) return;
+        File[] files = new File(mDataRoot, "install").listFiles();
+        if (files == null) return;
+        for (File file : files) {
+            if (file.getName().startsWith(".")) continue;
+            String lower = file.getName().toLowerCase(Locale.ROOT);
+            if (file.isFile() && lower.endsWith(".iso")) {
+                setSource(SOURCE_GAME, file.getAbsolutePath(), false);
+                break;
+            }
+        }
+        new Thread(() -> {
+            for (File file : files) {
+                if (!file.isFile() || file.getName().startsWith(".")) continue;
+                String p = file.getAbsolutePath();
+                if (file.getName().toLowerCase(Locale.ROOT).endsWith(".iso")) continue;
+                Installer.SourceCheck check = Installer.inspectAny(p);
+                if (!check.supported) continue;
+                mMain.post(() -> applyAutoDetectedSource(p, check));
+            }
+        }, "PreselectInstall").start();
+    }
+
+    private void applyAutoDetectedSource(String path, Installer.SourceCheck check) {
+        if ("dlc_both".equals(check.role)) {
+            if (mSources[SOURCE_TLAD] == null) {
+                mSources[SOURCE_TLAD] = path;
+                mSourceChecks[SOURCE_TLAD] = check;
+            }
+            if (mSources[SOURCE_TBOGT] == null) {
+                mSources[SOURCE_TBOGT] = path;
+                mSourceChecks[SOURCE_TBOGT] = check;
+            }
+        } else {
+            int slot = preferredSlotForRole(check.role);
+            if (slot < 0) return;
+            if (slot == SOURCE_UPDATE && mUsingBundledUpdate && mBundledUpdatePath != null) return;
+            if (mSources[slot] == null) {
+                mSources[slot] = path;
+                mSourceChecks[slot] = check;
+                if (slot == SOURCE_UPDATE) mUsingBundledUpdate = false;
             }
         }
         updateInstallViews(null);
     }
 
-    @SuppressWarnings("deprecation")
-    private void chooseSource(int index) {
-        if (!Installer.hasFileAccess(this)) {
+    private void clearSource(int index) {
+        mSources[index] = null;
+        mSourceChecks[index] = null;
+        mSlotInspecting[index] = false;
+        if (index == SOURCE_UPDATE) {
+            if (mBundledUpdatePath != null) {
+                mSources[SOURCE_UPDATE] = mBundledUpdatePath;
+                mUsingBundledUpdate = true;
+                mSourceChecks[SOURCE_UPDATE] = new Installer.SourceCheck(
+                        "tu8", "XEXP/STFS", true, new File(mBundledUpdatePath).length(),
+                        tr("Title Update 8 (0.0.8.5) 已内置", "Title Update 8 (0.0.8.5) Bundled"), "");
+            } else {
+                mUsingBundledUpdate = false;
+            }
+        }
+        updateInstallViews(null);
+    }
+
+    private void setSource(int index, String path) {
+        setSource(index, path, true);
+    }
+
+    private void setSource(int index, String path, boolean allowAutoRoute) {
+        if (path == null) {
+            clearSource(index);
+            return;
+        }
+        if (index == SOURCE_UPDATE) {
+            mUsingBundledUpdate = path.equals(mBundledUpdatePath);
+        }
+        mSources[index] = path;
+        mSourceChecks[index] = null;
+        mSlotInspecting[index] = true;
+        updateInstallViews(null);
+
+        new Thread(() -> {
+            Installer.SourceCheck check = Installer.inspectAny(path);
+            mMain.post(() -> onSourceInspected(index, path, check, allowAutoRoute));
+        }, "InspectSource").start();
+    }
+
+    private void onSourceInspected(int index, String path, Installer.SourceCheck check,
+                                   boolean allowAutoRoute) {
+        if (!path.equals(mSources[index])) return;
+        mSlotInspecting[index] = false;
+        mSourceChecks[index] = check;
+
+        if ("archive".equals(check.role) || "god_chunk".equals(check.role)) {
+            updateInstallViews(null);
             new AlertDialog.Builder(this)
-                    .setTitle(tr("授权文件访问", "Allow file access"))
-                    .setMessage(tr(
-                            "为了从设备存储读取游戏文件，需要授予「所有文件访问权限」。点击前往设置授权后返回。\n\n"
-                                    + "也可以直接把文件放进 Android/data/" + getPackageName() + "/files/install/。",
-                            "To read the game files from anywhere on this device, Liberty "
-                                    + "Recompiled needs access to all files. Android opens the setting "
-                                    + "next; enable it and come back.\n\nWithout it, copy the files into "
-                                    + "Android/data/" + getPackageName() + "/files/install/ instead."))
-                    .setPositiveButton(tr("打开设置", "Open setting"), (d, w) -> Installer.requestFileAccess(this, 2))
-                    .setNegativeButton(tr("取消", "Cancel"), null)
+                    .setTitle(tr("无法直接使用该文件", "Cannot use this file directly"))
+                    .setMessage(check.summary + "\n\n" + path)
+                    .setPositiveButton(tr("确定", "OK"), null)
                     .show();
             return;
         }
+
+        if (allowAutoRoute && check.supported) {
+            if ("dlc_both".equals(check.role)) {
+                mSources[SOURCE_TLAD] = path;
+                mSourceChecks[SOURCE_TLAD] = check;
+                mSources[SOURCE_TBOGT] = path;
+                mSourceChecks[SOURCE_TBOGT] = check;
+                if (index != SOURCE_TLAD && index != SOURCE_TBOGT) {
+                    clearSource(index);
+                }
+                toast(tr("检测到同时包含 TLAD 与 TBoGT 的合集包，已自动填入两个 DLC 槽位。",
+                        "Detected both TLAD & TBoGT; assigned both DLC slots."));
+                updateInstallViews(null);
+                return;
+            }
+            int target = preferredSlotForRole(check.role);
+            if (target >= 0 && target != index) {
+                mSources[index] = null;
+                mSourceChecks[index] = null;
+                mSources[target] = path;
+                mSourceChecks[target] = check;
+                if (target == SOURCE_UPDATE) mUsingBundledUpdate = false;
+                toast(tr("已自动识别文件类型并归位至「", "Auto-detected file role -> ")
+                        + sourceLabels()[target] + tr("」", ""));
+                updateInstallViews(null);
+                return;
+            }
+        }
+        updateInstallViews(null);
+    }
+
+    private boolean ensureFileAccess() {
+        if (Installer.hasFileAccess(this)) return true;
+        new AlertDialog.Builder(this)
+                .setTitle(tr("授权文件访问", "Allow file access"))
+                .setMessage(tr(
+                        "为了从机身存储或 SD 卡读取游戏文件（含无扩展名 STFS/GOD 及其 .data 文件夹），"
+                                + "需要授予「所有文件访问权限」。点击前往设置授权后返回。\n\n"
+                                + "也可以直接把文件放进 Android/data/" + getPackageName() + "/files/install/。",
+                        "To read game files and GOD folders from device storage or SD card, "
+                                + "allow all files access in Settings and return.\n\n"
+                                + "Or copy files into Android/data/" + getPackageName() + "/files/install/."))
+                .setPositiveButton(tr("打开设置", "Open setting"), (d, w) -> Installer.requestFileAccess(this, 2))
+                .setNegativeButton(tr("取消", "Cancel"), null)
+                .show();
+        return false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void chooseSource(int index) {
+        if (!ensureFileAccess()) return;
         Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
         intent.addCategory(Intent.CATEGORY_OPENABLE);
         intent.setType("*/*");
@@ -747,17 +1140,167 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    private void onSourcePicked(int index, Uri uri) {
-        String path = Installer.pathFromUri(this, uri);
+    @SuppressWarnings("deprecation")
+    private void chooseSourceFolder(int index) {
+        if (!ensureFileAccess()) return;
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        try {
+            startActivityForResult(intent, REQUEST_SOURCE_TREE + index);
+        } catch (Exception e) {
+            toast(tr("当前设备不支持文件夹选择器。", "Folder picker is unavailable on this device."));
+        }
+    }
+
+    private void scanCommonFolders() {
+        if (!ensureFileAccess() || mScanning || Installer.running()) return;
+        mScanning = true;
+        updateInstallViews(null);
+        new Thread(() -> {
+            List<File> roots = new ArrayList<>();
+            roots.add(new File(mDataRoot, "install"));
+            File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+            if (dl != null) roots.add(dl);
+            File ext = Environment.getExternalStorageDirectory();
+            if (ext != null) {
+                roots.add(new File(ext, "Downloads"));
+                roots.add(new File(ext, "Documents"));
+            }
+
+            List<File> candidates = new ArrayList<>();
+            for (File r : roots) {
+                collectScanCandidates(r, 0, candidates);
+            }
+
+            Map<Integer, String> foundPaths = new LinkedHashMap<>();
+            Map<Integer, Installer.SourceCheck> foundChecks = new LinkedHashMap<>();
+            int archiveCount = 0;
+            for (File f : candidates) {
+                String path = f.getAbsolutePath();
+                Installer.SourceCheck check = Installer.inspectAny(path);
+                if ("archive".equals(check.role)) {
+                    archiveCount++;
+                    continue;
+                }
+                if (!check.supported) continue;
+                if ("dlc_both".equals(check.role)) {
+                    if (!foundPaths.containsKey(SOURCE_TLAD)) {
+                        foundPaths.put(SOURCE_TLAD, path);
+                        foundChecks.put(SOURCE_TLAD, check);
+                    }
+                    if (!foundPaths.containsKey(SOURCE_TBOGT)) {
+                        foundPaths.put(SOURCE_TBOGT, path);
+                        foundChecks.put(SOURCE_TBOGT, check);
+                    }
+                } else {
+                    int slot = preferredSlotForRole(check.role);
+                    if (slot >= 0 && !foundPaths.containsKey(slot)) {
+                        foundPaths.put(slot, path);
+                        foundChecks.put(slot, check);
+                    }
+                }
+            }
+
+            final int skippedArchives = archiveCount;
+            final int checkedCount = candidates.size();
+            mMain.post(() -> {
+                mScanning = false;
+                StringBuilder report = new StringBuilder();
+                for (Map.Entry<Integer, String> e : foundPaths.entrySet()) {
+                    int slot = e.getKey();
+                    if (slot == SOURCE_UPDATE && mUsingBundledUpdate && mBundledUpdatePath != null) {
+                        continue;
+                    }
+                    mSources[slot] = e.getValue();
+                    mSourceChecks[slot] = foundChecks.get(slot);
+                    mSlotInspecting[slot] = false;
+                    if (slot == SOURCE_UPDATE) mUsingBundledUpdate = false;
+                    report.append("✓ ").append(sourceLabels()[slot]).append('\n')
+                            .append("   ").append(e.getValue()).append('\n');
+                }
+                updateInstallViews(null);
+                if (report.length() == 0) {
+                    String msg = tr(
+                            "已扫描 " + checkedCount + " 个候选文件，未找到可安装的美版 ISO 或 DLC。",
+                            "Scanned " + checkedCount + " candidates; no supported Base ISO or DLC found.");
+                    if (skippedArchives > 0) {
+                        msg += tr("\n\n检测到 " + skippedArchives + " 个压缩包（.zip/.7z/.rar），请先解压后再扫描或手动选择。",
+                                "\n\nFound " + skippedArchives + " archive(s); extract them first.");
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle(tr("未检测到新文件", "No supported files found"))
+                            .setMessage(msg)
+                            .setPositiveButton(tr("确定", "OK"), null)
+                            .show();
+                } else {
+                    if (skippedArchives > 0) {
+                        report.append('\n').append(tr(
+                                "另有 " + skippedArchives + " 个未解压压缩包被跳过。",
+                                skippedArchives + " archive(s) were skipped."));
+                    }
+                    new AlertDialog.Builder(this)
+                            .setTitle(tr("扫描完成", "Scan complete"))
+                            .setMessage(report.toString().trim())
+                            .setPositiveButton(tr("确定", "OK"), null)
+                            .show();
+                }
+            });
+        }, "ScanInstallDirs").start();
+    }
+
+    private static void collectScanCandidates(File dir, int depth, List<File> out) {
+        if (dir == null || !dir.isDirectory() || depth > 2 || out.size() >= 180) return;
+        String dirLower = dir.getName().toLowerCase(Locale.ROOT);
+        if (dirLower.startsWith(".") || dirLower.endsWith(".data")) return;
+        File[] items = dir.listFiles();
+        if (items == null) return;
+        for (File item : items) {
+            if (out.size() >= 180) return;
+            String name = item.getName();
+            if (name.startsWith(".")) continue;
+            if (item.isDirectory()) {
+                if (new File(item, "default.xex").isFile()
+                        || (new File(item, "setup2.xml").isFile() && new File(item, "content.dat").isFile())) {
+                    out.add(item);
+                } else {
+                    collectScanCandidates(item, depth + 1, out);
+                }
+                continue;
+            }
+            String lower = name.toLowerCase(Locale.ROOT);
+            long len = item.length();
+            boolean isGodHeader = len >= 32 * 1024 && len <= 512 * 1024
+                    && new File(item.getParentFile(), name + ".data").isDirectory();
+            boolean isCandidateFile = lower.endsWith(".iso") || lower.endsWith(".xexp")
+                    || lower.endsWith(".zip") || lower.endsWith(".7z") || lower.endsWith(".rar")
+                    || (len >= 3L * 1024 * 1024 && !lower.endsWith(".apk") && !lower.endsWith(".mp4"))
+                    || isGodHeader;
+            if (isCandidateFile) out.add(item);
+        }
+    }
+
+    private void onSourcePicked(int index, Uri uri, boolean isTree) {
+        String path = isTree ? Installer.pathFromTreeUri(uri) : Installer.pathFromUri(this, uri);
         if (path == null) {
-            toast(tr("该文件没有本地路径（可能是网盘文件），请从机身存储或 SD 卡选择。",
-                    "This file has no path on the device (cloud storage?). Pick it from the "
-                            + "device storage or an SD card."));
+            new AlertDialog.Builder(this)
+                    .setTitle(tr("无法获取本地路径", "Cannot resolve local path"))
+                    .setMessage(tr(
+                            "你从「最近文件 / 微信 / QQ / 网盘」选中的条目没有暴露真实文件路径。\n\n"
+                                    + "请点击左上角菜单 → 选择「手机存储 / 内部存储」→ 找到 Download 文件夹选取，"
+                                    + "或者直接用上方的「一键扫描下载与 install 目录」。",
+                            "This picker entry has no local filesystem path (cloud/Recents/chat app).\n\n"
+                                    + "Pick from Internal Storage -> Download, or use Auto-scan above."))
+                    .setPositiveButton(tr("确定", "OK"), null)
+                    .show();
             return;
         }
-        if (!new File(path).canRead()) {
-            toast(tr("无法读取 ", "Cannot read ") + path + tr("，请确认文件访问权限。",
-                    ". Check that file access is allowed."));
+        File target = new File(path);
+        if (!target.canRead()) {
+            new AlertDialog.Builder(this)
+                    .setTitle(tr("无读取权限", "Cannot read source"))
+                    .setMessage(tr("无法读取：\n", "Cannot read:\n") + path
+                            + tr("\n\n请确认「所有文件访问权限」已开启。", "\n\nVerify all-files permission is granted."))
+                    .setPositiveButton(tr("确定", "OK"), null)
+                    .show();
             return;
         }
         setSource(index, path);
@@ -765,7 +1308,27 @@ public class LauncherActivity extends Activity {
 
     private void startInstall() {
         boolean episodesOnly = mSources[SOURCE_GAME] == null;
-        if (!Installer.start(mSources[SOURCE_GAME], mSources[SOURCE_UPDATE], mSources[SOURCE_TLAD],
+        long freeBytes = mDataRoot != null ? mDataRoot.getUsableSpace() : Long.MAX_VALUE;
+        long needBytes = episodesOnly ? 2L * 1024 * 1024 * 1024 : 7L * 1024 * 1024 * 1024;
+        if (freeBytes < needBytes) {
+            new AlertDialog.Builder(this)
+                    .setTitle(tr("可用空间不足", "Low storage space"))
+                    .setMessage(tr("当前可用存储仅 ", "Available storage is ")
+                            + formatSize(freeBytes)
+                            + tr("，安装需要约 ", ", while installation needs about ")
+                            + formatSize(needBytes)
+                            + tr("。仍要继续尝试吗？", ". Continue anyway?"))
+                    .setPositiveButton(tr("继续", "Continue"), (d, w) -> runInstall(episodesOnly))
+                    .setNegativeButton(tr("取消", "Cancel"), null)
+                    .show();
+            return;
+        }
+        runInstall(episodesOnly);
+    }
+
+    private void runInstall(boolean episodesOnly) {
+        String updateArg = episodesOnly ? null : mSources[SOURCE_UPDATE];
+        if (!Installer.start(mSources[SOURCE_GAME], updateArg, mSources[SOURCE_TLAD],
                 mSources[SOURCE_TBOGT], mDataRoot)) {
             toast(tr("安装任务正在进行中。", "An installation is already running."));
             return;
@@ -774,6 +1337,23 @@ public class LauncherActivity extends Activity {
         showInstallProgress();
         mRightScroll.post(() -> mRightScroll.smoothScrollTo(0, 0));
         mCancelInstall.requestFocus();
+    }
+
+    private String displayPathWithSize(String path) {
+        File f = new File(path);
+        String name = f.getName();
+        String sizeStr = f.isFile() ? (" (" + formatSize(f.length()) + ")") : tr(" (文件夹)", " (folder)");
+        return name + sizeStr + "\n" + path;
+    }
+
+    private static String formatSize(long bytes) {
+        if (bytes >= 1000L * 1000 * 1000) {
+            return String.format(Locale.US, "%.2f GB", bytes / 1e9);
+        }
+        if (bytes >= 1000L * 1000) {
+            return String.format(Locale.US, "%.1f MB", bytes / 1e6);
+        }
+        return String.format(Locale.US, "%.0f KB", Math.max(1.0, bytes / 1024.0));
     }
 
     private void showInstallProgress() {
@@ -803,7 +1383,9 @@ public class LauncherActivity extends Activity {
         if (result != null && result.isEmpty()) {
             toast(tr("安装完成，点击 Play 开始游戏。", "Installation complete. Press Play."));
             Arrays.fill(mSources, null);
-            mInspection = null;
+            Arrays.fill(mSourceChecks, null);
+            Arrays.fill(mSlotInspecting, false);
+            mUsingBundledUpdate = false;
             mExpanded = false;
             refreshInstall();
             mPlay.requestFocus();
@@ -852,9 +1434,54 @@ public class LauncherActivity extends Activity {
         }
         int index = mDriverModes.indexOf(current);
         if (index < 0) index = 0;
+        if (!new File(mDataRoot, "driver.txt").isFile() && index < mDriverModes.size()) {
+            writeDriverMode(mDriverModes.get(index));
+        }
         mDrivers.check(index + 1);
         mDrivers.setOnCheckedChangeListener((group, id) -> onDriverChecked(id));
+        updateDriverAdvice();
         updateDriverNote(index);
+    }
+
+    private static int adrenoGeneration() {
+        if (!new File("/dev/kgsl-3d0").exists() && !new File("/sys/class/kgsl").exists()) {
+            return 0;
+        }
+        String gpu = readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
+        if (gpu != null) {
+            Matcher m = Pattern.compile("Adreno.*?([678])\\d\\d").matcher(gpu);
+            if (m.find()) {
+                return Integer.parseInt(m.group(1));
+            }
+        }
+        return -1;
+    }
+
+    private void updateDriverAdvice() {
+        if (mDriverAdvice == null) return;
+        int gen = adrenoGeneration();
+        String gpu = readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
+        if (gen == 0) {
+            mDriverAdvice.setText(tr(
+                    "检测到非骁龙 GPU（天玑 / Exynos / Tensor 等）：内置 Turnip 不兼容，请保持「系统默认驱动」（需支持 Vulkan 1.2）。",
+                    "Non-Adreno GPU detected: keep System driver (Vulkan 1.2 required)."));
+        } else if (gen == 8) {
+            mDriverAdvice.setText(tr(
+                    "检测到高通 " + (gpu != null ? gpu : "Adreno 8xx")
+                            + "：建议优先使用「系统默认驱动」，或导入 Gen8 专用 Turnip。",
+                    "Adreno 8xx detected: use System driver first, or import a Gen8 Turnip zip."));
+        } else if (gen == 6 || gen == 7) {
+            mDriverAdvice.setText(tr(
+                    "检测到高通 " + (gpu != null ? gpu : "Adreno " + gen + "xx")
+                            + "：推荐优先使用「Turnip 26.3.0-R6（内置）」。",
+                    "Adreno " + gen + "xx detected: bundled Turnip 26.3.0-R6 is recommended."));
+        } else {
+            mDriverAdvice.setText(tr(
+                    "本机芯片：" + Build.MODEL
+                            + "。Adreno 6xx/7xx 推荐内置 Turnip；8xx 或天玑/其他平台推荐「系统默认驱动」。",
+                    "Device: " + Build.MODEL
+                            + ". Adreno 6xx/7xx: Turnip R6; 8xx / Mali: System driver."));
+        }
     }
 
     private void addDriver(String mode, String name, String details) {
@@ -895,7 +1522,10 @@ public class LauncherActivity extends Activity {
 
     private String currentDriverMode() {
         String line = readFirstLine(new File(mDataRoot, "driver.txt"));
-        if (line == null) return DriverBridge.TURNIP;
+        if (line == null) {
+            int gen = adrenoGeneration();
+            return (gen == 0 || gen == 8) ? DriverBridge.SYSTEM : DriverBridge.TURNIP;
+        }
         String lower = line.toLowerCase(Locale.ROOT);
         if (lower.equals(DriverBridge.SYSTEM)) return DriverBridge.SYSTEM;
         if (lower.startsWith(DriverBridge.CUSTOM_PREFIX)) {
@@ -945,7 +1575,13 @@ public class LauncherActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode >= REQUEST_SOURCE && requestCode < REQUEST_SOURCE + mSources.length) {
             if (resultCode == RESULT_OK && data != null) {
-                onSourcePicked(requestCode - REQUEST_SOURCE, data.getData());
+                onSourcePicked(requestCode - REQUEST_SOURCE, data.getData(), false);
+            }
+            return;
+        }
+        if (requestCode >= REQUEST_SOURCE_TREE && requestCode < REQUEST_SOURCE_TREE + mSources.length) {
+            if (resultCode == RESULT_OK && data != null) {
+                onSourcePicked(requestCode - REQUEST_SOURCE_TREE, data.getData(), true);
             }
             return;
         }
@@ -1225,7 +1861,9 @@ public class LauncherActivity extends Activity {
                 fps != null ? ("0".equals(fps) ? tr("不限帧率", "Unlocked") : fps + " FPS")
                         : tr("默认帧率", "Default FPS"),
                 aa != null ? "AA: " + aa.toUpperCase(Locale.ROOT) : null,
-                audioQ != null ? tr("音频队列 ", "AudioQ ") + audioQ : null));
+                audioQ != null ? tr("音频队列 ", "AudioQ ") + audioQ : null,
+                getPreferences(MODE_PRIVATE).getBoolean(LibertyActivity.EXTRA_TRAINER, false)
+                        ? tr("修改器", "Trainer") : null));
     }
 
     private static String readUpscalerChoice(ArgsConfig cfg) {
@@ -1313,6 +1951,13 @@ public class LauncherActivity extends Activity {
         }
         zhMenu.setOnCheckedChangeListener((b, on) -> { if (on) zhFull.setChecked(false); });
         zhFull.setOnCheckedChangeListener((b, on) -> { if (on) zhMenu.setChecked(false); });
+
+        android.widget.CheckBox trainer = styledCheck(
+                tr("启用内置修改器（单机）", "Enable built-in trainer (single-player)"),
+                tr("默认关闭，不修改存档；联机时自动禁用。启用后游戏左上角显示可拖动悬浮按钮，下次启动生效。",
+                        "Off by default; never edits saves; auto-disabled online. Shows a draggable top-left overlay button on next launch."),
+                getPreferences(MODE_PRIVATE).getBoolean(LibertyActivity.EXTRA_TRAINER, false));
+        panel.addView(trainer, matchWrap(dp(8)));
 
         String curRes = cfg.get("resolution");
         RadioGroup resGroup = optionChoice(panel, tr("分辨率", "Resolution"), RES_VALUES, resLabels(),
@@ -1547,6 +2192,8 @@ public class LauncherActivity extends Activity {
             perfTestPreferences().edit().remove(PERF_THERMAL_GUARD).apply();
 
             if (cfg.save()) {
+                getPreferences(MODE_PRIVATE).edit()
+                        .putBoolean(LibertyActivity.EXTRA_TRAINER, trainer.isChecked()).apply();
                 refreshGraphicsSummary();
                 toast(tr("设置已保存至 args.txt。", "Graphics settings saved to args.txt."));
             } else {
@@ -1826,6 +2473,15 @@ public class LauncherActivity extends Activity {
                     getIntent().removeExtra(LibertyActivity.EXTRA_ZH_FULL);
                 }
                 if (debugLog) intent.putExtra(LibertyActivity.EXTRA_DEBUG_LOG, true);
+                boolean showTrainer = getPreferences(MODE_PRIVATE)
+                        .getBoolean(LibertyActivity.EXTRA_TRAINER, false);
+                if (getIntent().getBooleanExtra("play", false)
+                        && getIntent().hasExtra(LibertyActivity.EXTRA_TRAINER)) {
+                    // One launch only. This changes visibility and never runs an action.
+                    showTrainer = getIntent().getBooleanExtra(LibertyActivity.EXTRA_TRAINER, false);
+                    getIntent().removeExtra(LibertyActivity.EXTRA_TRAINER);
+                }
+                intent.putExtra(LibertyActivity.EXTRA_TRAINER, showTrainer);
                 android.content.SharedPreferences perf = perfTestPreferences();
                 intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, perf.getBoolean(PERF_SHADOWS_OFF, false));
                 intent.putExtra(LibertyActivity.EXTRA_HALF_DRAW_DISTANCE,

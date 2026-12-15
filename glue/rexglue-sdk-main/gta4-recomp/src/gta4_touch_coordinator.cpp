@@ -147,6 +147,7 @@ gta4::touch::MapGesture g_map_gesture;
 ReplaySnapshot g_replay;
 bool g_context_controls_were_active = false;
 std::atomic<bool> g_title_input_owned{false};
+std::atomic<bool> g_trainer_menu_open{false};
 std::atomic<uint64_t> g_poll_epoch{0};
 
 uint8_t LoadU8(uint8_t* base, uint32_t address) noexcept {
@@ -749,8 +750,14 @@ void GTA4_SetTouchTitleInputOwned(bool owned) noexcept {
   if (owned) GTA4_CancelTouchGameplayReplay();
 }
 
+void GTA4_SetTouchTrainerMenuOpen(bool open) noexcept {
+  g_trainer_menu_open.store(open, std::memory_order_release);
+  if (open) GTA4_CancelTouchGameplayReplay();
+}
+
 bool GTA4_TouchTitleInputOwned() noexcept {
-  return g_title_input_owned.load(std::memory_order_acquire);
+  return g_title_input_owned.load(std::memory_order_acquire) ||
+         g_trainer_menu_open.load(std::memory_order_acquire);
 }
 
 void GTA4_TouchObserveHudSubmit(const PPCContext& context, uint8_t* base) noexcept {

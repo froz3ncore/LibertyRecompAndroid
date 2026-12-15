@@ -39,6 +39,12 @@
         <!-- Lets `adb shell simpleperf` sample this process. -->
         <profileable android:shell="true" />
 
+        <provider
+            android:name=".LogShareProvider"
+            android:authorities="${applicationId}.logprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
         <!-- Android's PERFORMANCE and BATTERY game modes (Android 13+), so the
              system and device makers' game tools treat this as a game; some
              cap the clocks of an app they do not know as one. -->

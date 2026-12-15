@@ -50,6 +50,7 @@ void GTA4_CancelTouchGameplayReplay() noexcept;
 // UI-thread-safe ownership signal. It only publishes host state; cancellation
 // and all guest interaction remain on the next guest input poll.
 void GTA4_SetTouchTitleInputOwned(bool owned) noexcept;
+void GTA4_SetTouchTrainerMenuOpen(bool open) noexcept;
 bool GTA4_TouchTitleInputOwned() noexcept;
 
 // Multiplexed by legal_screen_trace.cpp's existing HUD text hook.

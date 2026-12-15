@@ -76,6 +76,22 @@ JNIEXPORT jstring JNICALL Java_com_libertyrecomp_Installer_nativeInspect(JNIEnv*
   return ToJava(env, json);
 }
 
+// Universal source classification for Base ISO, TU8, TLAD, TBoGT, archives, and GOD chunks.
+JNIEXPORT jstring JNICALL Java_com_libertyrecomp_Installer_nativeInspectAny(JNIEnv* env, jclass,
+                                                                            jstring path_value) {
+  const std::string path = FromJava(env, path_value);
+  const auto info = gta4::install::InspectAnySource(std::filesystem::path(path));
+  const std::string json =
+      std::string("{\"role\":\"") + JsonEscape(info.role) +
+      "\",\"container\":\"" + JsonEscape(info.container) +
+      "\",\"supported\":" + (info.supported ? "true" : "false") +
+      ",\"sizeBytes\":" + std::to_string(info.size_bytes) +
+      ",\"summary\":\"" + JsonEscape(info.summary) +
+      "\",\"diagnostics\":\"" + JsonEscape(info.diagnostics) +
+      "\"}";
+  return ToJava(env, json);
+}
+
 // Empty when the game under game_root can start, otherwise the reason.
 JNIEXPORT jstring JNICALL Java_com_libertyrecomp_Installer_nativeInstallState(JNIEnv* env, jclass,
                                                                               jstring root_value) {
@@ -83,6 +99,24 @@ JNIEXPORT jstring JNICALL Java_com_libertyrecomp_Installer_nativeInstallState(JN
   const bool ready =
       gta4::install::IsInstallReady(std::filesystem::path(FromJava(env, root_value)), &reason);
   return ToJava(env, ready ? std::string() : (reason.empty() ? "not installed" : reason));
+}
+
+// {"gameReady":bool,"gameReason":"...","tladReady":bool,"tbogtReady":bool}
+JNIEXPORT jstring JNICALL Java_com_libertyrecomp_Installer_nativeInstallSummary(
+    JNIEnv* env, jclass, jstring install_root_value) {
+  const std::filesystem::path root(FromJava(env, install_root_value));
+  std::string reason;
+  const bool game_ready = gta4::install::IsInstallReady(root / "game", &reason);
+  const bool tlad_ready = gta4::install::IsEpisodeReady(root / "dlc", gta4::install::Episode::kTlad);
+  const bool tbogt_ready =
+      gta4::install::IsEpisodeReady(root / "dlc", gta4::install::Episode::kTbogt);
+  const std::string json =
+      std::string("{\"gameReady\":") + (game_ready ? "true" : "false") +
+      ",\"gameReason\":\"" + JsonEscape(reason) +
+      "\",\"tladReady\":" + (tlad_ready ? "true" : "false") +
+      ",\"tbogtReady\":" + (tbogt_ready ? "true" : "false") +
+      "}";
+  return ToJava(env, json);
 }
 
 // Installs into install_root (the LibertyRecomp folder; the game lands in

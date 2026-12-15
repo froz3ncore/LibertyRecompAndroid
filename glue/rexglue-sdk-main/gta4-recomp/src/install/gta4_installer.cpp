@@ -1134,4 +1134,176 @@ Result Install(const Selection& selection, const std::filesystem::path& install_
   }
 }
 
+AnySourceInspection InspectAnySource(const std::filesystem::path& path) {
+  AnySourceInspection out;
+  out.role = "invalid";
+  std::error_code fs_error;
+  if (path.empty() || !std::filesystem::exists(path, fs_error) || fs_error) {
+    out.summary = "The selected path does not exist or cannot be accessed.";
+    return out;
+  }
+
+  const bool is_dir = std::filesystem::is_directory(path, fs_error);
+  if (!is_dir && std::filesystem::is_regular_file(path, fs_error)) {
+    out.size_bytes = std::filesystem::file_size(path, fs_error);
+    if (fs_error) out.size_bytes = 0;
+
+    std::ifstream head(path, std::ios::binary);
+    std::array<uint8_t, 8> magic{};
+    if (head && head.read(reinterpret_cast<char*>(magic.data()), 4)) {
+      head.read(reinterpret_cast<char*>(magic.data() + 4), 4);
+      const size_t got = static_cast<size_t>(head.gcount()) + 4;
+      const bool is_zip = got >= 4 && magic[0] == 'P' && magic[1] == 'K' &&
+                          ((magic[2] == 3 && magic[3] == 4) || (magic[2] == 5 && magic[3] == 6));
+      const bool is_7z = got >= 6 && magic[0] == '7' && magic[1] == 'z' && magic[2] == 0xBC &&
+                         magic[3] == 0xAF && magic[4] == 0x27 && magic[5] == 0x1C;
+      const bool is_rar = got >= 4 && magic[0] == 'R' && magic[1] == 'a' && magic[2] == 'r' &&
+                          magic[3] == '!';
+      const bool is_gz = got >= 2 && magic[0] == 0x1F && magic[1] == 0x8B;
+      if (is_zip || is_7z || is_rar || is_gz) {
+        out.role = "archive";
+        out.container = "Archive";
+        out.summary = "Compressed archive detected. Extract it first before selecting.";
+        return out;
+      }
+    }
+
+    const std::string fname = Lowercase(path.filename().string());
+    const std::string parent_name = Lowercase(path.parent_path().filename().string());
+    if (parent_name.size() > 5 && parent_name.ends_with(".data") && fname.starts_with("data")) {
+      out.role = "god_chunk";
+      out.container = "GOD Chunk";
+      out.summary =
+          "This is a GOD/SVOD data chunk inside '.data/'. Pick the 44KB header file outside '.data/' instead.";
+      return out;
+    }
+
+    if (Lowercase(path.extension().string()) == ".xexp") {
+      out.container = "XEXP";
+      std::vector<uint8_t> bytes;
+      std::string err;
+      XexInfo patch_info;
+      if (!ReadHostFile(path, bytes, err) || !ParseXex(bytes, patch_info, err)) {
+        out.summary = err.empty() ? "Unreadable XEXP file." : err;
+        return out;
+      }
+      const uint32_t patch_flags = rex::XEX_MODULE_MODULE_PATCH | rex::XEX_MODULE_PATCH_DELTA;
+      if ((patch_info.module_flags & patch_flags) == patch_flags &&
+          patch_info.has_delta_descriptor &&
+          patch_info.delta_target_version == kRequiredTargetVersion &&
+          HashBytes(bytes) == kRequiredPatchSha256) {
+        out.role = "tu8";
+        out.supported = true;
+        out.summary = "Title Update 8 (0.0.8.5) XEXP - Supported";
+      } else {
+        out.summary = "This XEXP is not the required USA GTA IV Title Update 8 (0.0.8.5).";
+      }
+      return out;
+    }
+  }
+
+  out.container = is_dir ? "Folder"
+                         : (Lowercase(path.extension().string()) == ".iso" ? "ISO" : "STFS/SVOD");
+
+  std::string mount_error;
+  auto mounted = MountSource(path, mount_error);
+  if (!mounted) {
+    if (!is_dir && Lowercase(path.extension().string()) != ".iso") {
+      auto header = rex::filesystem::StfsContainerDevice::ReadPackageHeader(path);
+      if (header) {
+        const auto data_dir = std::filesystem::path(path.string() + ".data");
+        if (!std::filesystem::is_directory(data_dir, fs_error)) {
+          out.summary = "SVOD/GOD header found, but companion '" + data_dir.filename().string() +
+                        "/' folder is missing in the same directory.";
+          return out;
+        }
+      }
+    }
+    const auto game_check = InspectGameSource(path);
+    out.diagnostics = FormatGameSourceDiagnostics(game_check);
+    out.summary = !mount_error.empty() ? mount_error : FormatGameSourceInspection(game_check);
+    return out;
+  }
+
+  const auto xexp_matches = FindEntries(mounted->root, "default.xexp");
+  if (xexp_matches.size() == 1 &&
+      (!mounted->package_title_id || *mounted->package_title_id == kGta4TitleId)) {
+    std::vector<uint8_t> bytes;
+    std::string err;
+    XexInfo patch_info;
+    if (ReadEntryBytes(xexp_matches.front().entry, bytes, err) &&
+        ParseXex(bytes, patch_info, err) &&
+        patch_info.has_delta_descriptor &&
+        patch_info.delta_target_version == kRequiredTargetVersion &&
+        HashBytes(bytes) == kRequiredPatchSha256) {
+      out.role = "tu8";
+      out.supported = true;
+      out.summary = "Title Update 8 (0.0.8.5) - Supported";
+      return out;
+    }
+  }
+
+  const bool has_tlad = FindDlcPayloadRoot(mounted->root, Episode::kTlad) != nullptr;
+  const bool has_tbogt = FindDlcPayloadRoot(mounted->root, Episode::kTbogt) != nullptr;
+  const bool title_ok = !mounted->package_title_id || *mounted->package_title_id == kGta4TitleId;
+
+  const auto xex_matches = FindEntries(mounted->root, "default.xex");
+  if (!xex_matches.empty()) {
+    const auto game_check = InspectGameSource(path);
+    out.diagnostics = FormatGameSourceDiagnostics(game_check);
+    if (game_check.supported()) {
+      out.role = "base";
+      out.supported = true;
+      out.summary = FormatGameSourceInspection(game_check);
+      return out;
+    }
+    if (title_ok && has_tlad && has_tbogt) {
+      out.role = "dlc_both";
+      out.supported = true;
+      out.summary = "Episodes Package (TLAD + TBoGT) - Supported";
+      return out;
+    }
+    if (title_ok && has_tlad) {
+      out.role = "tlad";
+      out.supported = true;
+      out.summary = "The Lost and Damned (TLAD) - Supported";
+      return out;
+    }
+    if (title_ok && has_tbogt) {
+      out.role = "tbogt";
+      out.supported = true;
+      out.summary = "The Ballad of Gay Tony (TBoGT) - Supported";
+      return out;
+    }
+    out.summary = FormatGameSourceInspection(game_check);
+    return out;
+  }
+
+  if (!title_ok) {
+    out.summary = "Xbox content package belongs to a different game.";
+    return out;
+  }
+  if (has_tlad && has_tbogt) {
+    out.role = "dlc_both";
+    out.supported = true;
+    out.summary = "Episodes Package (TLAD + TBoGT) - Supported";
+    return out;
+  }
+  if (has_tlad) {
+    out.role = "tlad";
+    out.supported = true;
+    out.summary = "The Lost and Damned (TLAD) - Supported";
+    return out;
+  }
+  if (has_tbogt) {
+    out.role = "tbogt";
+    out.supported = true;
+    out.summary = "The Ballad of Gay Tony (TBoGT) - Supported";
+    return out;
+  }
+
+  out.summary = "Not recognized as GTA IV USA Base ISO, Title Update 8, TLAD, or TBoGT.";
+  return out;
+}
+
 }  // namespace gta4::install

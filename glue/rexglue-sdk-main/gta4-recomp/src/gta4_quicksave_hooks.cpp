@@ -1,11 +1,15 @@
 #include "gta4_quicksave_hooks.h"
+#include "gta4_trainer.h"
 #include "input/context_touch_activity.h"
 #include "gta4_quicksave_policy.h"
 #include "gta4_phone_quicksave_profiles.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -31,7 +35,8 @@ REXCVAR_DEFINE_BOOL(gta4_trace_quicksave, false, "GTA IV/Diagnostics",
 namespace gta4::quicksave {
 namespace {
 // All addresses below come from generated PPC and the existing script-aware input hooks.
-constexpr uint32_t kEpisode = 0x82B39504, kExecutingThread = 0x8319277C, kGlobals = 0x831927B4;
+constexpr uint32_t kEpisode = 0x82B39504, kExecutingThread = 0x8319277C, kThreadList = 0x83192788,
+                   kGlobals = 0x831927B4;
 constexpr uint32_t kPlayerIndex = 0x82A98778, kPlayerTable = 0x82C01C70;
 constexpr uint32_t kPhoneCreated = 0x831D4DD4, kFrontendRequest = 0x82BFA13C,
                    kFrontendVisible = 0x82BFA144, kSaveSucceeded = 0x82BF984D;
@@ -107,24 +112,81 @@ struct NativeEntry {
   std::string_view name;
   uint32_t handler = 0;
 };
-std::array natives = {NativeEntry{"GET_PLAYER_ID"},
-                      NativeEntry{"IS_PLAYER_PLAYING"},
-                      NativeEntry{"IS_PLAYER_CONTROL_ON"},
-                      NativeEntry{"GET_PLAYER_CHAR"},
-                      NativeEntry{"IS_CHAR_DEAD"},
-                      NativeEntry{"IS_PED_RAGDOLL"},
-                      NativeEntry{"IS_CHAR_IN_AIR"},
-                      NativeEntry{"GET_MISSION_FLAG"},
-                      NativeEntry{"IS_MINIGAME_IN_PROGRESS"},
-                      NativeEntry{"IS_MEMORY_CARD_IN_USE"},
-                      NativeEntry{"IS_AUTO_SAVE_IN_PROGRESS"},
-                      NativeEntry{"IS_SYSTEM_UI_SHOWING"},
-                      NativeEntry{"IS_MOBILE_PHONE_CALL_ONGOING"},
-                      NativeEntry{"IS_SCREEN_FADED_IN"},
-                      NativeEntry{"IS_NETWORK_GAME_RUNNING"},
-                      NativeEntry{"NETWORK_IS_SESSION_STARTED"},
-                      NativeEntry{"IS_WANTED_LEVEL_GREATER"},
-                      NativeEntry{"PRINT_HELP"}};
+std::array natives = {
+    NativeEntry{"GET_PLAYER_ID"},
+    NativeEntry{"IS_PLAYER_PLAYING"},
+    NativeEntry{"IS_PLAYER_CONTROL_ON"},
+    NativeEntry{"GET_PLAYER_CHAR"},
+    NativeEntry{"IS_CHAR_DEAD"},
+    NativeEntry{"IS_PED_RAGDOLL"},
+    NativeEntry{"IS_CHAR_IN_AIR"},
+    NativeEntry{"GET_MISSION_FLAG"},
+    NativeEntry{"IS_MINIGAME_IN_PROGRESS"},
+    NativeEntry{"IS_MEMORY_CARD_IN_USE"},
+    NativeEntry{"IS_AUTO_SAVE_IN_PROGRESS"},
+    NativeEntry{"IS_SYSTEM_UI_SHOWING"},
+    NativeEntry{"IS_MOBILE_PHONE_CALL_ONGOING"},
+    NativeEntry{"IS_SCREEN_FADED_IN"},
+    NativeEntry{"IS_NETWORK_GAME_RUNNING"},
+    NativeEntry{"NETWORK_IS_SESSION_STARTED"},
+    NativeEntry{"IS_NETWORK_GAME_PENDING"},
+    NativeEntry{"IS_NETWORK_SESSION"},
+    NativeEntry{"IS_WANTED_LEVEL_GREATER"},
+    NativeEntry{"PRINT_HELP"},
+    NativeEntry{"DOES_CHAR_EXIST"},
+    NativeEntry{"IS_CHAR_INJURED"},
+    NativeEntry{"GET_PLAYER_MAX_HEALTH"},
+    NativeEntry{"GET_CHAR_HEALTH"},
+    NativeEntry{"SET_CHAR_HEALTH"},
+    NativeEntry{"GET_PLAYER_MAX_ARMOUR"},
+    NativeEntry{"GET_CHAR_ARMOUR"},
+    NativeEntry{"ADD_ARMOUR_TO_CHAR"},
+    NativeEntry{"CLEAR_WANTED_LEVEL"},
+    NativeEntry{"APPLY_WANTED_LEVEL_CHANGE_NOW"},
+    NativeEntry{"SET_MAX_WANTED_LEVEL"},
+    NativeEntry{"STORE_WANTED_LEVEL"},
+    NativeEntry{"SET_POLICE_IGNORE_PLAYER"},
+    NativeEntry{"SET_PLAYER_INVINCIBLE"},
+    NativeEntry{"SET_CHAR_INVINCIBLE"},
+    NativeEntry{"SET_CHAR_PROOFS"},
+    NativeEntry{"SET_PLAYER_FAST_RELOAD"},
+    NativeEntry{"IS_CHAR_IN_ANY_CAR"},
+    NativeEntry{"STORE_CAR_CHAR_IS_IN_NO_SAVE"},
+    NativeEntry{"DOES_VEHICLE_EXIST"},
+    NativeEntry{"FIX_CAR"},
+    NativeEntry{"SET_VEHICLE_DIRT_LEVEL"},
+    NativeEntry{"SET_CAR_CAN_BE_DAMAGED"},
+    NativeEntry{"SET_CAR_PROOFS"},
+    NativeEntry{"SET_CAR_STRONG"},
+    NativeEntry{"SET_CAR_HEADING"},
+    NativeEntry{"SET_CAR_ON_GROUND_PROPERLY"},
+    NativeEntry{"IS_MODEL_IN_CDIMAGE"},
+    NativeEntry{"IS_THIS_MODEL_A_VEHICLE"},
+    NativeEntry{"REQUEST_MODEL"},
+    NativeEntry{"HAS_MODEL_LOADED"},
+    NativeEntry{"MARK_MODEL_AS_NO_LONGER_NEEDED"},
+    NativeEntry{"CREATE_CAR"},
+    NativeEntry{"SET_TIME_OF_DAY"},
+    NativeEntry{"GET_TIME_OF_DAY"},
+    NativeEntry{"FORCE_TIME_OF_DAY"},
+    NativeEntry{"RELEASE_TIME_OF_DAY"},
+    NativeEntry{"FORCE_WEATHER_NOW"},
+    NativeEntry{"RELEASE_WEATHER"},
+    NativeEntry{"GET_CURRENT_WEATHER"},
+    NativeEntry{"ADD_SCORE"},
+    NativeEntry{"STORE_SCORE"},
+    NativeEntry{"GET_FIRST_BLIP_INFO_ID"},
+    NativeEntry{"DOES_BLIP_EXIST"},
+    NativeEntry{"GET_BLIP_COORDS"},
+    NativeEntry{"GET_OFFSET_FROM_CHAR_IN_WORLD_COORDS"},
+    NativeEntry{"GET_CHAR_HEADING"},
+    NativeEntry{"GET_CHAR_COORDINATES"},
+    NativeEntry{"SET_CHAR_COORDINATES"},
+    NativeEntry{"SET_CAR_COORDINATES"},
+    NativeEntry{"GET_GROUND_Z_FOR_3D_COORD"},
+    NativeEntry{"LOAD_SCENE"},
+    NativeEntry{"REQUEST_COLLISION_AT_POSN"},
+};
 uint32_t NativeAddress(std::string_view name) {
   std::lock_guard lock(native_mutex);
   for (const auto& n : natives)
@@ -132,38 +194,155 @@ uint32_t NativeAddress(std::string_view name) {
       return n.handler;
   return 0;
 }
-// Use a separate PPC stack frame and the game's real native context layout.
-// Existing VM argument arrays and return storage are never reused or overwritten.
-std::optional<uint32_t> Invoke(PPCContext& parent, uint8_t* base, std::string_view name,
-                               std::initializer_list<uint32_t> values = {},
-                               int output_argument = -1) {
+struct NativeCallResult {
+  uint32_t ret = 0;
+  std::array<uint32_t, 8> outs{};
+  std::array<float, 3> vec{};
+};
+
+// Streaming/model natives (e.g. REQUEST_MODEL, MARK_MODEL_AS_NO_LONGER_NEEDED, CREATE_CAR)
+// dereference g_CurrentScrThread (kExecutingThread) and bind refcounts to its ThreadId.
+// When Poll() runs outside scrThread::Update, borrow an active persistent thread such as "main".
+uint32_t SelectPersistentScriptThread(uint8_t* base) {
+  if (Span(base, kExecutingThread, 4)) {
+    const uint32_t current = Read(base, kExecutingThread);
+    if (current && Span(base, current, 144) && Read(base, current + 4) != 0)
+      return current;
+  }
+  if (!Span(base, kThreadList, 8))
+    return 0;
+  const uint32_t items = Read(base, kThreadList);
+  const uint16_t count = uint16_t(Read(base, kThreadList + 4) >> 16);
+  if (!items || !count || count > 512 || !Span(base, items, uint32_t(count) * 4))
+    return 0;
+  uint32_t ambient = 0;
+  uint32_t fallback = 0;
+  for (uint16_t i = 0; i < count; ++i) {
+    const uint32_t thread = Read(base, items + uint32_t(i) * 4);
+    if (!Span(base, thread, 144) || Read(base, thread + 4) == 0 ||
+        Read(base, thread + kThreadState) == 2) {
+      continue;
+    }
+    if (ProgramName(base, thread + kThreadName) == "main")
+      return thread;
+    if (!ambient && Byte(base, thread + 128) == 0)
+      ambient = thread;
+    if (!fallback)
+      fallback = thread;
+  }
+  return ambient ? ambient : fallback;
+}
+
+struct ExecutingThreadScope {
+  uint8_t* base = nullptr;
+  uint32_t previous = 0;
+  bool active = false;
+  ExecutingThreadScope(uint8_t* b, uint32_t thread) : base(b) {
+    if (thread && Span(base, kExecutingThread, 4, true)) {
+      previous = Read(base, kExecutingThread);
+      if (!previous) {
+        Write(base, kExecutingThread, thread);
+        active = true;
+      }
+    }
+  }
+  ~ExecutingThreadScope() {
+    if (active)
+      Write(base, kExecutingThread, previous);
+  }
+};
+
+// Use a separate PPC stack frame and RAGE's full 0x60-byte scrNativeCallContext
+// layout, executing SetVectorResults copyback for Vector3 outputs after return.
+std::optional<NativeCallResult> InvokeEx(PPCContext& parent, uint8_t* base, std::string_view name,
+                                         std::initializer_list<uint32_t> values = {},
+                                         uint32_t output_mask = 0, int vec_output_arg = -1) {
   const uint32_t address = NativeAddress(name);
   auto* runtime = rex::Runtime::instance();
   auto* dispatcher = runtime ? runtime->function_dispatcher() : nullptr;
   auto* function = dispatcher && address ? dispatcher->GetFunction(address) : nullptr;
-  if (!function || values.size() > 8 || parent.r1.u32 < 0x200)
+  if (!function || values.size() > 8 || parent.r1.u32 < 0x240)
     return std::nullopt;
-  const uint32_t frame = (parent.r1.u32 - 0x200u) & ~15u;
-  if (!Span(base, frame, 0x200, true))
+  const uint32_t current_thread =
+      Span(base, kExecutingThread, 4) ? Read(base, kExecutingThread) : 0;
+  const uint32_t script_thread =
+      current_thread ? current_thread : SelectPersistentScriptThread(base);
+  const bool needs_script_thread =
+      (name == "REQUEST_MODEL" || name == "MARK_MODEL_AS_NO_LONGER_NEEDED" ||
+       name == "CREATE_CAR");
+  if (needs_script_thread && !script_thread)
     return std::nullopt;
-  const uint32_t context = frame + 0x80, result = frame + 0xC0, arguments = frame + 0xD0;
+  const uint32_t frame = (parent.r1.u32 - 0x240u) & ~15u;
+  if (!Span(base, frame, 0x240, true))
+    return std::nullopt;
+  const uint32_t context = frame + 0x80;
+  const uint32_t result = frame + 0xE0;
+  const uint32_t arguments = frame + 0xF0;
+  const uint32_t outputs = frame + 0x110;
+  const uint32_t vec_out = frame + 0x130;
   Write(base, frame, parent.r1.u32);
+  for (uint32_t off = 0; off < 0x60; off += 4)
+    Write(base, context + off, 0);
   Write(base, context, result);
   Write(base, context + 4, uint32_t(values.size()));
   Write(base, context + 8, arguments);
-  Write(base, context + 12, 0);
   Write(base, result, 0);
+  for (uint32_t c = 0; c < 4; ++c)
+    Write(base, vec_out + c * 4, 0);
+
+  std::array<uint32_t, 8> out_addrs{};
+  size_t out_count = 0;
   size_t i = 0;
   for (const auto value : values) {
-    Write(base, arguments + uint32_t(i) * 4, int(i) == output_argument ? result : value);
+    if (int(i) == vec_output_arg) {
+      Write(base, arguments + uint32_t(i) * 4, vec_out);
+    } else if ((output_mask & (1u << uint32_t(i))) != 0) {
+      const uint32_t out_addr = outputs + uint32_t(out_count) * 4;
+      Write(base, out_addr, value);
+      Write(base, arguments + uint32_t(i) * 4, out_addr);
+      out_addrs[out_count++] = out_addr;
+    } else {
+      Write(base, arguments + uint32_t(i) * 4, value);
+    }
     ++i;
   }
+
   PPCContext call = parent;
   call.r1.u32 = frame;
   call.r3.u32 = context;
   call.lr = 0x82844BA0;
-  function(call, base);
-  return Read(base, result);
+  {
+    ExecutingThreadScope thread_scope(base, script_thread);
+    function(call, base);
+  }
+
+  const uint32_t vec_count = Read(base, context + 12);
+  for (uint32_t vi = 0; vi < std::min<uint32_t>(vec_count, 4u); ++vi) {
+    const uint32_t dest = Read(base, context + 16 + vi * 4);
+    if (dest && Span(base, dest, 12, true)) {
+      for (uint32_t c = 0; c < 3; ++c)
+        Write(base, dest + c * 4, Read(base, context + 32 + vi * 16 + c * 4));
+    }
+  }
+
+  NativeCallResult res{};
+  res.ret = Read(base, result);
+  for (size_t k = 0; k < out_count; ++k)
+    res.outs[k] = Read(base, out_addrs[k]);
+  for (uint32_t c = 0; c < 3; ++c)
+    res.vec[c] = std::bit_cast<float>(Read(base, vec_out + c * 4));
+  return res;
+}
+
+std::optional<uint32_t> Invoke(PPCContext& parent, uint8_t* base, std::string_view name,
+                               std::initializer_list<uint32_t> values = {},
+                               int output_argument = -1) {
+  const uint32_t mask =
+      (output_argument >= 0 && output_argument < 8) ? (1u << uint32_t(output_argument)) : 0u;
+  const auto res = InvokeEx(parent, base, name, values, mask);
+  if (!res)
+    return std::nullopt;
+  return mask ? res->outs[0] : res->ret;
 }
 struct Text {
   std::string_view key, value;
@@ -251,6 +430,8 @@ Session CurrentSession(uint8_t* base) {
   result.ped = Read(base, info + kPedOffset);
   return result;
 }
+#include "gta4_trainer.inc"
+
 Denial Eligibility(PPCContext& parent, uint8_t* base, const Session& session,
                    bool check_busy = true) {
   Conditions conditions;
@@ -403,16 +584,24 @@ bool EnsureThunks() {
 }
 void ResetWorld() {
   gta4::input::ResetTouchActivityPrograms();
-  std::lock_guard lock(state_mutex);
-  world_epoch.fetch_add(1);
-  transaction.Reset();
-  installed = {};
-  program_addresses = {};
-  next_poll = 0;
+  {
+    std::lock_guard lock(state_mutex);
+    world_epoch.fetch_add(1);
+    transaction.Reset();
+    installed = {};
+    program_addresses = {};
+    next_poll = 0;
+  }
+  ResetTrainer();
 }
 void Poll(PPCContext& parent, uint8_t* base) {
   if (inside_poll)
     return;
+  struct Scope {
+    Scope() { inside_poll = true; }
+    ~Scope() { inside_poll = false; }
+  } scope;
+  PollTrainer(parent, base);
   const uint64_t now = Now();
   Phase phase;
   {
@@ -422,10 +611,6 @@ void Poll(PPCContext& parent, uint8_t* base) {
       return;
     next_poll = now + 16;
   }
-  struct Scope {
-    Scope() { inside_poll = true; }
-    ~Scope() { inside_poll = false; }
-  } scope;
   Observation observation;
   observation.session = CurrentSession(base);
   observation.milliseconds = now;
@@ -523,6 +708,15 @@ bool ResolveText(PPCContext& context, uint8_t* base) {
   return false;
 }
 }  // namespace gta4::quicksave
+
+namespace gta4::trainer {
+int Submit(int action, int arg0, int arg1) {
+  return quicksave::SubmitTrainer(action, arg0, arg1);
+}
+int Status() { return quicksave::TrainerStatus(); }
+std::array<int, kStateFields> State() { return quicksave::TrainerState(); }
+void SetMenuOpen(bool open) { quicksave::TrainerSetMenuOpen(open); }
+}  // namespace gta4::trainer
 
 extern "C" void sub_82846AE8(PPCContext& ctx, uint8_t* base) {
   using namespace gta4::quicksave;
