@@ -85,6 +85,8 @@ REXCVAR_DECLARE(bool, gta4_modern_shaders);
 REXCVAR_DECLARE(uint32_t, gta4_drawable_reference_limit);
 REXCVAR_DEFINE_BOOL(gta4_native_pixel_snap_fonts, true, "GTA IV/Graphics/Text",
                     "Snap GTA IV font quads to native framebuffer pixels");
+REXCVAR_DEFINE_DOUBLE(gta4_zh_font_scale, 1.0, "GTA IV/Graphics/Text",
+                      "Font scale factor for zh_full Chinese UI and subtitles");
 REXCVAR_DEFINE_BOOL(
     gta4_native_light_clear_x890_filler_flag, false, "GTA IV/Diagnostics",
     "Diagnostic-only removal of the authored filler-light flag from apartment bulb x890")
@@ -5029,15 +5031,27 @@ constexpr uint32_t kZhFontDescTable = 0x82B99B9C;
 #endif
 constexpr unsigned kZhMaxLines = 6;
 
-// Bind the atlas that owns `font`. r1 (guest stack) must stay valid, so the
-// register file is copied rather than zero-initialised.
-static void BindFontAtlas(PPCContext& ctx, uint8_t* base, uint32_t font) {
-  if (font >= gta4::zh_full::kFontCount) return;
-  const uint32_t descriptor = LoadU32(base, kZhFontDescTable + font * 500);
-  if (!descriptor) return;
+// Retail descriptor table slots (0..2) map to vector font ids {1, 3, 2}, so
+// slot 0 -> font1 (atlas 0, permanent), slot 1 -> font3 (atlas 2, permanent),
+// slot 2 -> font2 (atlas 1, streamed fonts_streamed_1.xtd, gated by 0x82AB35A0).
+constexpr std::array<uint32_t, 3> kAtlasToGuestSlot = {0, 2, 1};
+constexpr uint32_t kZhFontStreamSlot = 0x82AB35A0;
+
+static bool IsFontSlotReady(uint8_t* base, uint32_t slot) {
+  if (slot >= kAtlasToGuestSlot.size()) return false;
+  if (slot == 2 && LoadU32(base, kZhFontStreamSlot) == 0xFFFFFFFFu) return false;
+  return LoadU32(base, kZhFontDescTable + slot * 500) != 0;
+}
+
+// Bind the descriptor at guest `slot`. r1 (guest stack) must stay valid, so
+// the register file is copied rather than zero-initialised.
+static bool BindFontSlot(PPCContext& ctx, uint8_t* base, uint32_t slot) {
+  if (!IsFontSlotReady(base, slot)) return false;
+  const uint32_t descriptor = LoadU32(base, kZhFontDescTable + slot * 500);
   PPCContext bind = ctx;
   bind.r3.u64 = descriptor;
   __imp__sub_8227EE00(bind, base);
+  return true;
 }
 
 // Full Chinese pack: draw the replacement string ourselves, one quad per
@@ -5073,14 +5087,15 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
 
   const float x = LoadF32(base, box);
   const float y_top = LoadF32(base, box + 4), y_bottom = LoadF32(base, box + 12);
+  const float font_scale = std::clamp(float(REXCVAR_GET(gta4_zh_font_scale)), 0.75f, 1.40f);
   // Box height in x-normalized units: one full-width CJK cell.
-  const float cjk = std::abs(y_bottom - y_top) * float(height) / float(width);
-  if (!(cjk > 0) || !(run->width > 0)) return false;
+  const float cjk = std::abs(y_bottom - y_top) * float(height) / float(width) * font_scale;
+  if (!(cjk > 0) || (!run->direct_dlc && !(run->width > 0))) return false;
   const bool flip = LoadF32(base, uv + 4) > LoadF32(base, uv + 12);
   const float middle = (y_top + y_bottom) * 0.5f;
   const float y_scale = float(width) / float(height);  // x units -> y units
-  uint32_t retail_font = LoadU8(base, kZhFontField);
-  if (retail_font >= kFontCount) retail_font = 0;
+  uint32_t retail_slot = LoadU8(base, kZhFontField);
+  if (retail_slot >= kAtlasToGuestSlot.size()) retail_slot = 0;
 
   // Layout pass: honour explicit breaks and measure every line on its own.
   std::array<float, kZhMaxLines> line_width{};
@@ -5098,6 +5113,8 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
       const std::string_view token = run->text.substr(p - t.bytes, t.bytes);
       const uint32_t symbol = LookupIconToken(ctx, base, token);
       if (symbol) advance = SymbolAdvance(base, symbol);
+    } else if (t.kind == TokenKind::kAscii) {
+      advance = TokenAdvance(ctx, base, t, cjk) * font_scale;
     } else {
       advance = TokenAdvance(ctx, base, t, cjk);
     }
@@ -5106,25 +5123,36 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
   }
   if (!(natural > 0)) return false;
 
-  const float avail = run->width / float(lines);
+  const bool near_bottom = std::min(y_top, y_bottom) > 0.70f;
+  const bool center_subtitle = run->subtitle && near_bottom;
+  const float retail_width = run->width / float(lines);
+  float avail = retail_width;
+  if (run->direct_dlc && center_subtitle) {
+    avail = 0.84f;
+  } else if (run->direct_dlc && !(avail > 0.0f)) {
+    avail = std::max(cjk, 1.0f - x);
+  } else if (font_scale > 1.0f) {
+    avail = (center_subtitle || (near_bottom && run->align == AlignMode::kCenter))
+                ? std::max(avail, 0.84f / float(lines))
+                : std::max(avail, run->width * std::min(font_scale, 1.15f) / float(lines));
+  }
   float scale = 1.0f;
   for (unsigned i = 0; i < lines; ++i)
     if (line_width[i] > avail) scale = std::min(scale, avail / line_width[i]);
   scale = std::min(scale, 1.0f);
 
-  // Centered fragments (such as wrapped subtitles whose retail box is centered
-  // around x=0.5) stay centered inside their retail width; left-edge fragments
-  // (such as HUD help boxes) anchor at the box left edge.
-  const bool center_fragment =
-      run->left_align && std::abs((x + avail * 0.5f) - 0.5f) < 0.08f;
   std::array<float, kZhMaxLines> line_left{};
-  for (unsigned i = 0; i < lines; ++i)
-    line_left[i] = (run->left_align && !center_fragment)
-                       ? x
-                       : x + (avail - line_width[i] * scale) * 0.5f;
+  for (unsigned i = 0; i < lines; ++i) {
+    const float w = line_width[i] * scale;
+    if (center_subtitle) {
+      line_left[i] = SubtitleLineLeft(w);
+      continue;
+    }
+    line_left[i] = AnchoredLineLeft(run->align, x, retail_width, w);
+  }
 
   // One line advance, in the direction the retail box already runs.
-  const float pitch = std::abs(y_bottom - y_top) * 1.2f;
+  const float pitch = std::abs(y_bottom - y_top) * font_scale * 1.2f;
   const float down = std::copysign(pitch, y_bottom - y_top);
 
   unsigned drawn = 0;
@@ -5147,38 +5175,65 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
       icon_token = run->text.substr(p - t.bytes, t.bytes);
       icon_symbol = LookupIconToken(ctx, base, icon_token);
       if (icon_symbol) raw_advance = SymbolAdvance(base, icon_symbol);
+    } else if (t.kind == TokenKind::kAscii) {
+      raw_advance = TokenAdvance(ctx, base, t, cjk) * font_scale;
     } else {
       raw_advance = TokenAdvance(ctx, base, t, cjk);
     }
     const float advance = raw_advance * scale;
     const float line_middle = middle + float(line) * down;
     if (t.kind == TokenKind::kAscii) {
-      const uint8_t cell = data.ascii_cell(retail_font, t.byte);
-      if (cell != kNoAsciiCell && advance > 0) {
-        if (bound != retail_font) { BindFontAtlas(ctx, base, retail_font); bound = retail_font; }
-        constexpr float kRetailStep = 1.0f / 16.0f;  // 128px cell in a 2048 atlas
-        const float u0 = float(cell % 16) * kRetailStep;
-        const float v0 = float(cell / 16) * kRetailStep;
-        StoreF32(base, box, pen);
-        StoreF32(base, box + 4, y_top + float(line) * down);
-        StoreF32(base, box + 8, pen + advance);
-        StoreF32(base, box + 12, y_bottom + float(line) * down);
-        StoreF32(base, uv, u0);
-        StoreF32(base, uv + 4, v0 + (flip ? kRetailStep : 0.0f));
-        StoreF32(base, uv + 8, u0 + kRetailStep);
-        StoreF32(base, uv + 12, v0 + (flip ? 0.0f : kRetailStep));
-        PPCContext glyph = ctx;
-        DrawFontQuad(glyph, base);
+      if (t.byte > 32 && advance > 0) {
+        // Delegate ASCII/Latin characters to the retail sub_821F1EE0 path so
+        // they use the game's live kLookup (fonts.dat) and exact row/UV math
+        // across font1/2/3 instead of assuming a 16x16 128px grid.
+        if (bound != retail_slot) {
+          if (!BindFontSlot(ctx, base, retail_slot)) {
+            pen += advance;
+            continue;
+          }
+          bound = retail_slot;
+        }
+        const float ascii_scale = font_scale * scale;
+        const float saved_ys = LoadF32(base, kZhGlyphState + 12);
+        const float saved_xs = LoadF32(base, kZhGlyphState + 16);
+        if (ascii_scale != 1.0f) {
+          StoreF32(base, kZhGlyphState + 12, saved_ys * ascii_scale);
+          StoreF32(base, kZhGlyphState + 16, saved_xs * ascii_scale);
+        }
+        PPCContext ch = ctx;
+        ch.r5.u64 = (uint64_t(t.byte) - 32) & 0xFF;
+        ch.f1.f64 = double(pen);
+        ch.f2.f64 = double(run->retail_y + float(line) * down +
+                           0.5f * (y_bottom - y_top) * (1.0f - ascii_scale));
+        auto* saved_drawing = drawing;
+        drawing = nullptr;
+        __imp__sub_821F1EE0(ch, base);
+        drawing = saved_drawing;
+        if (ascii_scale != 1.0f) {
+          StoreF32(base, kZhGlyphState + 12, saved_ys);
+          StoreF32(base, kZhGlyphState + 16, saved_xs);
+        }
         ++drawn;
       }
     } else if (t.kind == TokenKind::kChinese) {
       const Slot* s = t.glyph_known ? data.slot(t.glyph) : nullptr;
       if (s && s->ink && advance > 0) {
-        if (bound != s->font) {
+        const uint32_t target_slot =
+            s->font < kAtlasToGuestSlot.size() ? kAtlasToGuestSlot[s->font]
+                                               : uint32_t(kAtlasToGuestSlot.size());
+        if (!IsFontSlotReady(base, target_slot)) {
+          pen += advance;
+          continue;
+        }
+        if (bound != target_slot) {
           const unsigned atlas_before = bound;
-          BindFontAtlas(ctx, base, s->font);
-          bound = s->font;
-          if (bound != atlas_before && s->font != retail_font) ++glyph_atlas;
+          if (!BindFontSlot(ctx, base, target_slot)) {
+            pen += advance;
+            continue;
+          }
+          bound = target_slot;
+          if (bound != atlas_before && target_slot != retail_slot) ++glyph_atlas;
         }
         const CellUV cell = CellGeometry(s->px, s->py);
         // The retail box is y-down (box+12 < box+4). Preserve that ordering
@@ -5213,15 +5268,15 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
       __imp__sub_821F1EE0(icon, base);
       drawing = saved_drawing;
       StoreU32(base, kZhGlyphState + 44, saved_symbol);
-      // The symbol branch rebinds the batch font atlas on exit.
-      bound = retail_font;
+      // The symbol branch rebinds the batch font slot on exit.
+      bound = retail_slot;
       ++drawn;
     }
     pen += advance;
   }
-  // Leave the batch's own atlas bound: the guest re-binds at the end of
+  // Leave the batch's own slot bound: the guest re-binds at the end of
   // sub_821F1EE0, but not if it thinks the descriptor is unchanged.
-  if (bound != ~0u && bound != retail_font) BindFontAtlas(ctx, base, retail_font);
+  if (bound != ~0u && bound != retail_slot) BindFontSlot(ctx, base, retail_slot);
   if (drawn) {
     run->drawn = true;
     run->drawn_glyphs = drawn;
@@ -5243,7 +5298,7 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
       ZH_LOG("run glyphs=%u lines=%u scale=%.3f width=%.4f box=[%.4f %.4f %.4f %.4f] cjk=%.4f mid=%.4f font=%u binds=%u align=%d",
              drawn, lines, double(scale), double(run->width),
              double(x), double(y_top), double(LoadF32(base, box + 8)), double(y_bottom),
-             double(cjk), double(middle), retail_font, glyph_atlas, int(run->left_align));
+             double(cjk), double(middle), retail_slot, glyph_atlas, int(run->align));
   }
   return drawn != 0;
 }
@@ -5254,6 +5309,9 @@ extern "C" void sub_821F1670(PPCContext& ctx, uint8_t* base) {
     if (const auto* data = gta4::zh_full::Data::Load()) {
       if (DrawChineseRun(ctx, base, *data)) return;
     }
+    // Never draw the placeholder used to obtain a DLC glyph rectangle.
+    // DrawFullLabel will fall back to the unmodified source if needed.
+    if (gta4::zh_full::drawing->direct_dlc) return;
   }
   auto* run = gta4::zh_menu::drawing;
   if (!run || ctx.lr != 0x821F2308 || !IsNativeMode()) {

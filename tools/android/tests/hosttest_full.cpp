@@ -24,14 +24,50 @@ int main(int argc, char** argv) {
               d->key_count(), d->english_count(), d->table_count(), d->glyph_count(),
               d->max_index());
   assert(d->key_count() == 57630);
-  assert(d->english_count() == 29676);
+  assert(d->english_count() >= 29676);
   assert(d->table_count() == 524);
 
+  // The two wrapped lines of Roman's opening dialogue share the screen center.
+  assert(IsSubtitleText(
+      "~z~Drive us to our place on Mohawk, it's just up the road. I'll let you know when we're there."));
+  assert(IsSubtitleText("  ~z~A second line"));
+  assert(!IsSubtitleText("Move ~z~ the radar"));
+  assert(!IsSubtitleText("New Game"));
+  assert(IsDlcChinese("~z~\x80\x93 GTA IV 4~n~\x80\x93", *d));
+  assert(!IsDlcChinese("~z~GTA IV 4~n~", *d));
+  assert(!IsDlcChinese("\x80\x93\x80", *d));
+  assert(ContainsTokenSpan("~z~\x80\x93~n~\x80\x93", "\x80\x93"));
+  assert(!ContainsTokenSpan("\x80\x93\x80\x93", "\x93\x80"));
+  for (float width : {0.31f, 0.16f}) {
+    assert(std::abs(SubtitleLineLeft(width) + width * 0.5f - 0.5f) < 0.0001f);
+  }
+  // Short bottom prompt from the TBoGT HUD, with 1.15x font scaling.
+  for (float width : {0.0184f, 0.0446f, 0.21f}) {
+    const float left = AnchoredLineLeft(AlignMode::kCenter, 0.4908f, 0.0184f, width);
+    assert(std::abs(left + width * 0.5f - 0.5f) < 0.0001f);
+    const float right = AnchoredLineLeft(AlignMode::kRight, 0.8881f, 0.0683f, width);
+    assert(std::abs(right + width - 0.9564f) < 0.0001f);
+    assert(AnchoredLineLeft(AlignMode::kLeft, 0.0705f, 0.0747f, width) == 0.0705f);
+  }
+  for (std::string_view label : {"Map", "Brief", "Stats", "Controls", "Audio",
+                                 "Display", "Game", "MOVE", "SELECT", "BACK"}) {
+    assert(!IsDlcChinese(label, *d));
+    const auto translated = d->LookupEnglish(label);
+    assert(translated && IsDlcChinese(translated->chinese, *d));
+  }
+
   // --- 1. sparse index space ------------------------------------------------
-  assert(d->glyph_count() == 3594u);
-  assert(d->max_index() == 3593u);
+  for (std::string_view code : {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"}) {
+    std::string storage;
+    const std::string source = std::string(code) + "  /  22:02  /  $500";
+    const auto result = d->LookupTemplate(source, storage);
+    assert(result && IsDlcChinese(result->chinese, *d));
+    assert(result->chinese.substr(4) == std::string_view(source).substr(3));
+  }
+  assert(d->glyph_count() >= 3594u);
+  assert(d->max_index() == d->glyph_count() - 1);
   unsigned idx = 0;
-  for (unsigned i : {1448u, 1842u, 3309u, 3328u, 3495u, 3593u}) {
+  for (unsigned i : {1448u, 1842u, 3309u, 3328u, 3495u, unsigned(d->max_index())}) {
     const unsigned lead = 0x80 + (i >> 7), trail = 0x80 + (i & 127);
     assert(d->DecodeGlyph(uint8_t(lead), uint8_t(trail), idx) && idx == i);
   }
@@ -51,14 +87,14 @@ int main(int argc, char** argv) {
   // --- 2. cell geometry -----------------------------------------------------
   const CellUV first = CellGeometry(0, 0);
   const CellUV last = CellGeometry(kAtlasExtent - kCell, kAtlasExtent - kCell);
-  assert(std::fabs(first.du - 21.0f / 2048.0f) < 1e-6f);
+  assert(std::fabs(first.du - float(kCell) / 2048.0f) < 1e-6f);
   // Exactness matters: with 1/GRID the step is too large by up to a pixel per
   // cell and the last cell runs off the atlas.
-  assert(std::fabs(first.du * 2048.0f - 21.0f) < 1e-3f);
+  assert(std::fabs(first.du * 2048.0f - float(kCell)) < 1e-3f);
   assert(std::fabs(last.u0 - (kAtlasExtent - kCell) / 2048.0f) < 1e-6f);
   assert(last.u0 + last.du <= 1.0f);
-  std::printf("  cell UV step = %.9f (21/2048), highest edge %.6f\n",
-              first.du, last.u0 + last.du);
+  std::printf("  cell UV step = %.9f (%u/2048), highest edge %.6f\n",
+              first.du, kCell, last.u0 + last.du);
 
   // --- 3. every glyph in every atlas ---------------------------------------
   // Each glyph lives in exactly one atlas, so the per-atlas totals must add up
@@ -67,7 +103,7 @@ int main(int argc, char** argv) {
   size_t total_baked = 0;
   for (unsigned atlas_index = 0; atlas_index < kFontCount; ++atlas_index) {
     std::fill(atlas.begin(), atlas.end(), uint8_t(0));
-    assert(d->Populate(atlas, atlas_index));
+    const bool populated = d->Populate(atlas, atlas_index);
     const auto baked = std::count_if(atlas.begin(), atlas.end(), [](uint8_t v) { return v > 0; });
     size_t glyphs = 0;
     for (unsigned i = 0; i < d->glyph_count(); ++i) {
@@ -76,10 +112,14 @@ int main(int argc, char** argv) {
     }
     std::printf("  Populate(font%u): %zu glyphs, %zu ink pixels\n",
                 atlas_index + 1, glyphs, size_t(baked));
-    assert(glyphs > 0 && baked > 1000);
+    if (atlas_index == 0 || atlas_index == 2) {
+      assert(populated && glyphs > 0 && baked > 1000);
+    } else {
+      assert(!populated && glyphs == 0 && baked == 0);
+    }
     total_baked += glyphs;
   }
-  assert(total_baked == 3593);  // no duplication: one atlas per glyph
+  assert(total_baked >= 3128);  // no duplication: all referenced + frontend glyphs in permanent font1+font3
   assert(!d->Populate(atlas, kFontCount));
 
   // Slots must be unique WITHIN an atlas (the same cell may exist in another).
@@ -88,7 +128,7 @@ int main(int argc, char** argv) {
   for (unsigned i = 0; i < d->glyph_count(); ++i) {
     const Slot* s = d->slot(i);
     assert(s);
-    if (!s->ink) { assert(i == kSeparatorIndex); continue; }
+    if (!s->ink) continue;
     assert(s->font < kFontCount);
     assert(s->px + kCell <= kAtlasExtent && s->py + kCell <= kAtlasExtent);
     // Tiles must sit inside ONE 128px retail block: no straddling its border.
@@ -98,9 +138,16 @@ int main(int argc, char** argv) {
     used[cell] = 1;
     ++nonempty;
   }
+  assert(total_baked == nonempty);
+  assert(d->LookupEnglish("Roman") && d->LookupEnglish("Roman")->chinese == "Roman");
+  assert(d->LookupEnglish("Advanced") && d->LookupEnglish("Advanced")->chinese != "Advanced");
+  std::string tmpl_buf;
+  auto dd = d->LookupTemplate("Draw Distance (1.0x)", tmpl_buf);
+  assert(dd && dd->chinese != "Draw Distance (1.0x)" &&
+         dd->chinese.find("1.0x") != std::string_view::npos);
   std::printf("  %u glyphs on %u distinct cells, %u separator\n",
               nonempty, kGrid * kGrid, 1u);
-  assert(nonempty == 3593);
+  assert(nonempty >= 3128 && nonempty == total_baked);
 
   // --- text mapping ---------------------------------------------------------
   auto e = d->LookupEnglish("New Game");
@@ -128,6 +175,7 @@ int main(int argc, char** argv) {
     std::printf("  font%u ASCII cells addressable: %u\n", f + 1, mapped);
   }
 
-  std::printf("PASS ZHFL0006: sparse indices, 21/2048 UV, block-aligned tiles, ASCII map\n");
+  std::printf("PASS ZHFL0006: sparse indices, %u/2048 UV, block-aligned tiles, ASCII map\n",
+              kCell);
   return 0;
 }

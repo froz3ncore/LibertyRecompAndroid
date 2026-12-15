@@ -143,6 +143,17 @@ public class LibertyActivity extends SDLActivity {
     private long mOsdLastAt = 0L;
     /** Set once nativeGetPerf() proves unavailable, so it is not called every second. */
     private boolean mOsdPerfUnavailable;
+    private boolean mOsdEnabled = true;
+    private boolean mOsdShowFps = true;
+    private boolean mOsdShowCpu = true;
+    private boolean mOsdShowRam = true;
+    private boolean mOsdShowPower = true;
+    private boolean mOsdShowBattery = true;
+    private boolean mOsdShowAudio = true;
+    private boolean mOsdShowRootGpu = false;
+    private boolean mRootGpuUnavailable = false;
+    private volatile String mRootGpuText = "";
+    private volatile boolean mRootGpuPending = false;
 
     private final Runnable mOsdTick = new Runnable() {
         @Override
@@ -157,27 +168,27 @@ public class LibertyActivity extends SDLActivity {
     };
 
     private void setupOsd() {
-        if (mArguments != null) {
-            for (String argument : mArguments) {
-                if ("--osd=false".equals(argument)) return;
-            }
+        if (!mOsdEnabled) return;
+        if (!mOsdShowFps && !mOsdShowCpu && !mOsdShowRam
+                && !mOsdShowPower && !mOsdShowBattery && !mOsdShowAudio && !mOsdShowRootGpu) {
+            return;
         }
         try {
             mOsd = new TextView(this);
-            mOsd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+            mOsd.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
             mOsd.setTypeface(Typeface.MONOSPACE);
             mOsd.setTextColor(0xFFD8E2F0);
-            mOsd.setBackgroundColor(0x99000000);
-            mOsd.setPadding(14, 8, 14, 8);
+            mOsd.setBackgroundColor(0x88000000);
+            mOsd.setPadding(14, 5, 14, 5);
             mOsd.setClickable(false);
             mOsd.setFocusable(false);
-            mOsd.setGravity(Gravity.START);
+            mOsd.setSingleLine(true);
+            mOsd.setGravity(Gravity.CENTER);
             FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP | Gravity.END);
-            params.topMargin = 20;
-            params.rightMargin = 14;
+                    Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+            params.topMargin = 10;
             addContentView(mOsd, params);
         } catch (Throwable t) {
             Log.w(TAG, "OSD view could not be added", t);
@@ -192,7 +203,7 @@ public class LibertyActivity extends SDLActivity {
         if (mOsd == null) return;
 
         float fps = 0f, frameMs = 0f, draws = 0f, queue = 0f, latencyMs = 0f;
-        if (!mOsdPerfUnavailable) {
+        if ((mOsdShowFps || mOsdShowAudio) && !mOsdPerfUnavailable) {
             try {
                 float[] perf = nativeGetPerf();
                 if (perf != null && perf.length >= 5) {
@@ -208,32 +219,106 @@ public class LibertyActivity extends SDLActivity {
             }
         }
 
-        StringBuilder line = new StringBuilder(192);
-        line.append(fps > 0f
-                ? String.format(Locale.US, "FPS %.1f  %.1f ms", fps, frameMs)
-                : "FPS n/a");
-
-        long now = SystemClock.elapsedRealtime();
-        long ticks = readSelfCpuTicks();
-        if (ticks >= 0) {
-            if (mOsdLastTicks >= 0 && now > mOsdLastAt) {
-                // utime+stime advance 100 ticks per second while one core is busy.
-                double percent = (ticks - mOsdLastTicks) * 1000.0 / (now - mOsdLastAt);
-                line.append(String.format(Locale.US, "  CPU %.0f%%", percent));
+        List<String> parts = new ArrayList<>(6);
+        if (mOsdShowFps) {
+            float displayFps = frameMs > 0f ? (1000.0f / frameMs) : fps;
+            if (displayFps > 0f) {
+                parts.add(String.format(Locale.US, "FPS %4.1f %5.1fms %4dd",
+                        Math.min(displayFps, 99.9f),
+                        Math.min(frameMs, 999.9f),
+                        Math.min(Math.max((int) draws, 0), 9999)));
+            } else {
+                parts.add("FPS  n/a  --.-ms    0d");
             }
-            mOsdLastTicks = ticks;
-            mOsdLastAt = now;
         }
 
-        long rssKb = readSelfRssKb();
-        if (rssKb > 0) line.append(String.format(Locale.US, "  %.0f MB", rssKb / 1024.0));
-        if (draws > 0f) line.append(String.format(Locale.US, "  %d draws", (int) draws));
-
-        line.append('\n').append(readPowerLine());
-        if (queue > 0f || latencyMs > 0f) {
-            line.append(String.format(Locale.US, "\naudio q%.0f  %.0f ms", queue, latencyMs));
+        if (mOsdShowRootGpu && !mRootGpuUnavailable) {
+            triggerRootGpuSample();
+            String gpu = mRootGpuText;
+            if (gpu != null && !gpu.isEmpty()) parts.add(gpu);
         }
-        mOsd.setText(line);
+
+        if (mOsdShowCpu) {
+            long now = SystemClock.elapsedRealtime();
+            long ticks = readSelfCpuTicks();
+            String cpuText = "CPU ---%";
+            if (ticks >= 0) {
+                if (mOsdLastTicks >= 0 && now > mOsdLastAt) {
+                    double percent = (ticks - mOsdLastTicks) * 1000.0 / (now - mOsdLastAt);
+                    cpuText = String.format(Locale.US, "CPU %3.0f%%", Math.min(percent, 999.0));
+                }
+                mOsdLastTicks = ticks;
+                mOsdLastAt = now;
+            }
+            parts.add(cpuText);
+        }
+
+        if (mOsdShowRam) {
+            long rssKb = readSelfRssKb();
+            parts.add(rssKb > 0
+                    ? String.format(Locale.US, "%4.0fMB", Math.min(rssKb / 1024.0, 9999.0))
+                    : "  --MB");
+        }
+
+        if (mOsdShowPower || mOsdShowBattery) {
+            String pwr = readPowerLine(mOsdShowPower, mOsdShowBattery);
+            if (!pwr.isEmpty()) parts.add(pwr);
+        }
+
+        if (mOsdShowAudio) {
+            parts.add(String.format(Locale.US, "Aq%3.0f %3.0fms",
+                    Math.min(Math.max(queue, 0f), 999f),
+                    Math.min(Math.max(latencyMs, 0f), 999f)));
+        }
+
+        if (parts.isEmpty()) {
+            mOsd.setVisibility(View.GONE);
+            return;
+        }
+        mOsd.setVisibility(View.VISIBLE);
+        StringBuilder sb = new StringBuilder(160);
+        for (int i = 0; i < parts.size(); ++i) {
+            if (i > 0) sb.append(" | ");
+            sb.append(parts.get(i));
+        }
+        mOsd.setText(sb.toString());
+    }
+
+    /** Optional Root-only GPU telemetry interface; disables itself cleanly on non-root devices. */
+    private void triggerRootGpuSample() {
+        if (mRootGpuPending || mRootGpuUnavailable) return;
+        mRootGpuPending = true;
+        new Thread(() -> {
+            try {
+                File directBusy = new File("/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage");
+                if (directBusy.canRead()) {
+                    String val = readFirstLine(directBusy);
+                    if (val != null && !val.isEmpty()) {
+                        mRootGpuText = "GPU " + val.trim();
+                        return;
+                    }
+                }
+                Process proc = new ProcessBuilder("su", "-c",
+                        "cat /sys/class/kgsl/kgsl-3d0/gpu_busy_percentage 2>/dev/null")
+                        .redirectErrorStream(true).start();
+                try (BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                    String line = reader.readLine();
+                    int code = proc.waitFor();
+                    if (code == 0 && line != null && !line.trim().isEmpty()) {
+                        mRootGpuText = "GPU " + line.trim();
+                    } else {
+                        mRootGpuUnavailable = true;
+                        mRootGpuText = "";
+                    }
+                }
+            } catch (Throwable ignored) {
+                mRootGpuUnavailable = true;
+                mRootGpuText = "";
+            } finally {
+                mRootGpuPending = false;
+            }
+        }, "OsdRootGpu").start();
     }
 
     /** utime + stime of this process, in 10 ms clock ticks; -1 when unreadable. */
@@ -273,8 +358,8 @@ public class LibertyActivity extends SDLActivity {
      * on the sticky battery broadcast, so the two are combined here.
      */
     @SuppressWarnings("deprecation")
-    private String readPowerLine() {
-        StringBuilder out = new StringBuilder(96);
+    private String readPowerLine(boolean showPower, boolean showBattery) {
+        StringBuilder out = new StringBuilder(64);
         try {
             Intent battery = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
             int voltageMv = battery != null
@@ -284,33 +369,42 @@ public class LibertyActivity extends SDLActivity {
             int tenthsC = battery != null
                     ? battery.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) : 0;
 
-            BatteryManager manager = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
-            int microAmps = 0;
-            if (manager != null) {
-                try {
-                    microAmps = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
-                } catch (Throwable ignored) {
-                    microAmps = 0;
+            if (showPower) {
+                BatteryManager manager = (BatteryManager) getSystemService(Context.BATTERY_SERVICE);
+                int microAmps = 0;
+                if (manager != null) {
+                    try {
+                        microAmps = manager.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW);
+                    } catch (Throwable ignored) {
+                        microAmps = 0;
+                    }
+                }
+                if (microAmps == Integer.MIN_VALUE) microAmps = 0;
+                if (microAmps != 0 && Math.abs(microAmps) < 20000) microAmps *= 1000;
+
+                if (microAmps != 0 && voltageMv > 0) {
+                    double milliwatts = Math.abs(microAmps) * (voltageMv / 1000.0) / 1000.0;
+                    out.append(String.format(Locale.US, "%5.0fmW", Math.min(milliwatts, 99999.0)));
+                } else {
+                    out.append("   --mW");
                 }
             }
-            if (microAmps == Integer.MIN_VALUE) microAmps = 0;
-            // A few vendors report milliamps here instead of microamps.
-            if (microAmps != 0 && Math.abs(microAmps) < 20000) microAmps *= 1000;
-
-            if (microAmps != 0 && voltageMv > 0) {
-                double milliwatts = Math.abs(microAmps) * (voltageMv / 1000.0) / 1000.0;
-                out.append(String.format(Locale.US, "%.0f mW", milliwatts));
-            } else {
-                out.append("power n/a");
-            }
-            if (level >= 0 && scale > 0) {
-                out.append(String.format(Locale.US, "  %d%%", level * 100 / scale));
+            if (showBattery) {
+                if (out.length() > 0) out.append(' ');
+                if (level >= 0 && scale > 0) {
+                    out.append(String.format(Locale.US, "BAT %3d%%", level * 100 / scale));
+                } else {
+                    out.append("BAT  --%");
+                }
             }
             if (tenthsC > 0) {
-                out.append(String.format(Locale.US, "  %.1f C", tenthsC / 10.0));
+                if (out.length() > 0) out.append(' ');
+                out.append(String.format(Locale.US, "%4.1fC", Math.min(tenthsC / 10.0, 99.9)));
+            } else {
+                if (out.length() > 0) out.append(' ');
+                out.append("--.-C");
             }
-        } catch (Throwable t) {
-            out.append("power n/a");
+        } catch (Throwable ignored) {
         }
         return out.toString();
     }
@@ -506,6 +600,15 @@ public class LibertyActivity extends SDLActivity {
         boolean full = zhFull && zhFullPack.isFile() && zhFullPack.length() > 1024;
         setenv("LIBERTY_ZH_FULL", full ? zhFullPack.getAbsolutePath() : "");
         if (zhFull) Log.i(TAG, "zh-full: enabled=" + full + " bytes=" + zhFullPack.length());
+        mOsdEnabled = !arguments.contains("--osd=false");
+        mOsdShowFps = !arguments.contains("--osd_fps=false");
+        mOsdShowCpu = !arguments.contains("--osd_cpu=false");
+        mOsdShowRam = !arguments.contains("--osd_ram=false");
+        mOsdShowPower = !arguments.contains("--osd_power=false");
+        mOsdShowBattery = !arguments.contains("--osd_battery=false");
+        mOsdShowAudio = !arguments.contains("--osd_audio=false");
+        mOsdShowRootGpu = arguments.contains("--osd_root_gpu=true");
+        arguments.removeIf(a -> a.startsWith("--osd_"));
         // "Play (Debug Log)" from the launcher: the runtime logs at info level
         // and the whole process log is recorded into files/debug_logs/.
         applyPerformanceTestArguments(arguments);

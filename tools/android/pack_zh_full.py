@@ -15,6 +15,7 @@ import struct
 import sys
 import zlib
 from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parents[2]
 ZH_ROOT = Path("D:/gta-tools/pal/zh")
@@ -275,13 +276,15 @@ def main() -> int:
     ap.add_argument("--raw", type=Path, nargs="?", const=RAW, help="decoded fonts.xtd")
     ap.add_argument("--zh-root", type=Path, default=ZH_ROOT)
     ap.add_argument("--us-gxt", type=Path, default=US_GXT)
+    ap.add_argument("--dlc-gxt", type=Path, action="append", default=[],
+                    help="localized DLC GXT using the same decoded fonts.xtd (repeat per episode)")
     ap.add_argument("--out-dir", type=Path, default=OUT)
     args = ap.parse_args()
     zh_gxt = args.zh_root / "text/american.gxt"
     fonts_dat = args.zh_root / "data/fonts.dat"
     xtd = args.zh_root / "textures/fonts.xtd"
     font_inputs = (args.raw,) if args.raw else (PROBE, xtd)
-    for p in (zh_gxt, args.us_gxt, fonts_dat, *font_inputs, *ATLASES):
+    for p in (zh_gxt, args.us_gxt, fonts_dat, *args.dlc_gxt, *font_inputs, *ATLASES):
         if not p.is_file():
             print(f"missing input: {p}", file=sys.stderr)
             return 1
@@ -310,17 +313,88 @@ def main() -> int:
 
     eng_to_zh: dict[bytes, bytes] = {}
     eng_meta: dict[bytes, tuple[int, int]] = {}
+    # Prefer actual translations first, then preserve identity (e == z) entries
+    # like "Roman" / "Niko" so DrawFullLabel never falls back to fragment slicing.
     for name, h in common:
         e, z = us[name, h], zh[name, h]
-        if e == z or e in eng_to_zh:
+        if not e or e == z or e in eng_to_zh:
             continue
         eng_to_zh[e] = z
         eng_meta[e] = (table_idx[name], h)
-    eng_records: list[tuple[int, int, int, int, bytes]] = []
-    for e, z in sorted(eng_to_zh.items()):
-        off, ln = add_blob(z)
-        ti, h = eng_meta[e]
-        eng_records.append((off, ln, h, ti, e))
+    for name, h in common:
+        e, z = us[name, h], zh[name, h]
+        if not e or e in eng_to_zh:
+            continue
+        eng_to_zh[e] = z
+        eng_meta[e] = (table_idx[name], h)
+
+    # --- Menu -> Display -> Advanced custom UI strings ----------------------
+    frontend_zh = {
+        b"Advanced": "进阶设置",
+        b"Renderer (Restart)": "渲染器 (需重启)",
+        b"Emulated": "模拟",
+        b"Resolution": "分辨率",
+        b"Aspect Ratio": "画面比例",
+        b"Display Mode": "显示模式",
+        b"Vertical Sync": "垂直同步",
+        b"Frame Rate Limit": "帧率限制",
+        b"Draw Distance": "绘制距离",
+        b"Draw Distance (~a~)": "绘制距离 (~a~)",
+        b"Paper White": "纸白亮度",
+        b"Peak Brightness": "峰值亮度",
+        b"Anti-Aliasing": "抗锯齿",
+        b"Upscaler": "超分辨率",
+        b"Upscaling Quality": "超分质量",
+        b"Texture Filtering": "纹理过滤",
+        b"Anisotropic Filtering": "各向异性过滤",
+        b"Reflection Resolution": "反射分辨率",
+        b"Reflection MSAA": "反射抗锯齿",
+        b"Shadow Resolution": "阴影分辨率",
+        b"Output Dithering": "输出抖动",
+        b"Modern shaders": "现代着色器",
+        b"Motion Blur": "动态模糊",
+        b"Motion Controls": "体感控制",
+        b"Touch Controls": "触摸控制",
+        b"Edit Touch Layout": "编辑触摸布局",
+        b"DualSense Features": "DualSense 特性",
+        b"Skip Intro": "跳过开场",
+        b"Film Grain": "胶片颗粒",
+        b"Save": "保存",
+        b"Back": "返回",
+        b"Previous Page": "上一页",
+        b"Next Page": "下一页",
+        b"Automatic": "自动",
+        b"Display": "显示",
+        b"Windowed": "窗口",
+        b"Fullscreen": "全屏",
+        b"Off": "关",
+        b"On": "开",
+        b"Auto": "自动",
+        b"Auto HDR": "自动 HDR",
+        b"Mailbox (Low Latency)": "低延迟模式",
+        b"MSAA 2x (Deferred)": "MSAA 2x (延迟)",
+        b"MSAA 4x (Deferred)": "MSAA 4x (延迟)",
+        b"Low": "低",
+        b"Medium": "中",
+        b"High": "高",
+        b"Ultra": "极高",
+        b"Native": "原生",
+        b"Ultra Quality": "极高质量",
+        b"Quality": "质量",
+        b"Balanced": "平衡",
+        b"Performance": "性能",
+        b"Original": "原始",
+        b"Bilinear": "双线性",
+        b"Trilinear": "三线性",
+        b"Full": "完整",
+        b"Unlocked": "无限制",
+        b"Mouse Aim": "鼠标瞄准",
+        b"Hold": "按住",
+        b"Toggle": "切换",
+        b"Frame Generation": "帧生成",
+        b"Native AA": "原生抗锯齿",
+        b"Ultra Performance": "超级性能",
+    }
 
     # --- glyph records ------------------------------------------------------
     if args.raw:
@@ -331,23 +405,72 @@ def main() -> int:
     assert len(raw_global) == 0x260000 and raw_global[0x1010:0x1014] == b"M5FT"
 
     used = text_indices(list(zh.values()))
+    for path in args.dlc_gxt:
+        dlc_used = text_indices(list(parse_gxt(path.read_bytes()).values()))
+        print(f"DLC glyphs: {path}: {len(dlc_used)} ({len(dlc_used.keys() - used.keys())} additional)")
+        for index, count in dlc_used.items():
+            used[index] = used.get(index, 0) + count
     # Highest index that either the text uses or the font defines.
     highest = max(used)
     while glyph_rect(highest + 1) is not None:
         highest += 1
-    glyph_count = highest + 1
+    base_glyph_count = highest + 1
     print(f"text glyph indices     : {len(used)} (max {max(used)})")
-    print(f"font glyph records     : {highest + 1} indices 0..{highest}")
+    print(f"font glyph records     : {base_glyph_count} indices 0..{highest}")
 
     missing = sorted(i for i in used if glyph_rect(i) is None)
-    if missing != [SEPARATOR_INDEX]:
+    if set(missing) - {SEPARATOR_INDEX}:
         print(f"unexpected missing records: {missing}", file=sys.stderr)
         return 1
 
+    # Only bake retail glyphs that are actually referenced in GXT so spare cells
+    # inside permanent font1+font3 can hold all custom Advanced menu Hanzi cleanly.
     tiles: list[bytearray | None] = []
-    for index in range(glyph_count):
+    for index in range(base_glyph_count):
+        if index not in used:
+            tiles.append(None)
+            continue
         rect = glyph_rect(index)
         tiles.append(None if rect is None else rasterise(rect))
+
+    extra_chars = sorted({ch for s in frontend_zh.values() for ch in s if ord(ch) >= 0x80})
+    char_to_idx: dict[str, int] = {}
+    simhei = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 18)
+    for ch in extra_chars:
+        idx = len(tiles)
+        char_to_idx[ch] = idx
+        used[idx] = 1
+        tmp = Image.new("L", (32, 32), 0)
+        bb = ImageDraw.Draw(tmp).textbbox((0, 0), ch, font=simhei)
+        w, h = bb[2] - bb[0], bb[3] - bb[1]
+        ox = (INK - w) // 2 - bb[0] + (CELL - INK) // 2
+        oy = (INK - h) // 2 - bb[1] + (CELL - INK) // 2
+        im = Image.new("L", (CELL, CELL), 0)
+        ImageDraw.Draw(im).text((ox, oy), ch, fill=255, font=simhei)
+        tiles.append(bytearray(im.get_flattened_data()))
+
+    for eng_k, zh_str in frontend_zh.items():
+        if eng_k in eng_to_zh and eng_to_zh[eng_k] != eng_k:
+            continue
+        enc = bytearray()
+        for ch in zh_str:
+            if ord(ch) < 0x80:
+                enc.append(ord(ch))
+            else:
+                gidx = char_to_idx[ch]
+                enc.append(0x80 + (gidx >> 7))
+                enc.append(0x80 + (gidx & 0x7F))
+        eng_to_zh[eng_k] = bytes(enc)
+        eng_meta.setdefault(eng_k, (0, 0))
+
+    eng_records: list[tuple[int, int, int, int, bytes]] = []
+    for e, z in sorted(eng_to_zh.items()):
+        off, ln = add_blob(z)
+        ti, h = eng_meta[e]
+        eng_records.append((off, ln, h, ti, e))
+
+    glyph_count = len(tiles)
+    print(f"extra frontend Hanzi   : {len(extra_chars)} (total glyphs {glyph_count})")
 
     # --- glyph placement: only ink-free retail blocks, split by frequency ----
     pools = []
@@ -355,7 +478,7 @@ def main() -> int:
         blocks = free_blocks(atlas_alpha(n))
         pools.append(block_pool(blocks))
         print(f"font{n} free 128px blocks : {len(blocks)} -> {len(pools[-1])} cells at {CELL}px")
-    capacity = sum(len(p) for p in pools)
+    capacity = len(pools[0]) + len(pools[2])
     need = sum(1 for t in tiles if t is not None)
     print(f"total safe cells       : {capacity} (need {need})")
     if capacity < need:
@@ -363,18 +486,23 @@ def main() -> int:
         return 1
 
     # Most used glyphs first, so the common case needs one atlas -> one bind.
+    # Retail descriptor slot 0 owns font1 (atlas 0) and slot 1 owns font3 (atlas 2),
+    # both permanently loaded; slot 2 owns font2 (atlas 1, fonts_streamed_1.xtd).
+    # Pack strictly into permanent font1 + font3 so streamed font2 stays untouched.
     order = sorted((i for i, t in enumerate(tiles) if t is not None),
                    key=lambda i: (-used.get(i, 0), i))
     slots: list[tuple[int, int, int, int]] = [(0, 0, 255, 0)] * glyph_count
     per_atlas = [0, 0, 0]
-    atlas = 0
+    target_atlases = (0, 2)
+    pos_idx = 0
     taken = [0, 0, 0]
     for index in order:
-        while atlas < 3 and taken[atlas] >= len(pools[atlas]):
-            atlas += 1
-        if atlas >= 3:
-            print("ran out of atlas cells", file=sys.stderr)
+        while pos_idx < len(target_atlases) and taken[target_atlases[pos_idx]] >= len(pools[target_atlases[pos_idx]]):
+            pos_idx += 1
+        if pos_idx >= len(target_atlases):
+            print("ran out of permanent atlas cells", file=sys.stderr)
             return 1
+        atlas = target_atlases[pos_idx]
         px, py = pools[atlas][taken[atlas]]
         taken[atlas] += 1
         per_atlas[atlas] += 1

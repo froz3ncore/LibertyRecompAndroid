@@ -51,8 +51,8 @@
 namespace gta4::zh_full {
 
 inline constexpr unsigned kAtlasExtent = 2048;
-inline constexpr unsigned kCell = 21;                  // pixels per baked cell
-inline constexpr unsigned kInk = 19;                   // glyph box inside a cell
+inline constexpr unsigned kCell = 21;                  // pixels per baked cell (fits all glyphs in permanent font1+font3)
+inline constexpr unsigned kInk = 19;                   // glyph box inside a cell (1px border)
 inline constexpr unsigned kGrid = kAtlasExtent / kCell;  // 97 whole cells
 inline constexpr unsigned kCellUVScale = kCell;        // UV step = 21/2048
 inline constexpr uint32_t kLeadBase = 0x80;
@@ -152,6 +152,126 @@ class Data {
     if (lo < eng_strings_.size() && eng_strings_[lo] == english) {
       const auto& r = eng_[lo];
       return Entry{english, Blob(r.off, r.len), r.key_hash, r.table_idx};
+    }
+    return std::nullopt;
+  }
+
+  // Template lookup for GXT strings containing ~a~ or ~1~..~9~ placeholders
+  // (e.g. autosave overwrite prompts with mission name and date).
+  std::optional<Entry> LookupTemplate(std::string_view text, std::string& storage) const {
+    // The pause footer joins the weekday, clock and cash at runtime. The
+    // three-letter GXT keys have ambiguous short and long translations.
+    // Use the full weekday key to get the unambiguous two-glyph label.
+    if (text.size() >= 9 && text[0] >= 'A' && text[0] <= 'Z') {
+      size_t p = text.find_first_not_of(' ', 3);
+      if (p != text.npos && text[p] == '/') {
+        p = text.find_first_not_of(' ', p + 1);
+        const auto digit = [&](size_t i) { return text[i] >= '0' && text[i] <= '9'; };
+        if (p != text.npos && text.size() - p >= 5 && digit(p) && digit(p + 1) &&
+            text[p + 2] == ':' && digit(p + 3) && digit(p + 4)) {
+          static constexpr std::string_view days[] = {
+              "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"};
+          static constexpr std::string_view codes[] = {"MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"};
+          for (size_t i = 0; i < std::size(days); ++i) {
+            if (!text.starts_with(codes[i])) continue;
+            if (const auto day = LookupEnglish(days[i])) {
+              storage.assign(day->chinese);
+              storage.append(text.substr(3));
+              return Entry{text, storage, day->key_hash, day->table_idx};
+            }
+          }
+        }
+      }
+    }
+    for (const TemplateEntry& tmpl : templates_) {
+      if (tmpl.parts.size() < 2 || tmpl.slots.empty()) continue;
+      if (!text.starts_with(tmpl.parts.front()) || !text.ends_with(tmpl.parts.back()))
+        continue;
+      const size_t min_len = tmpl.literal_bytes + tmpl.slots.size();
+      if (text.size() < min_len) continue;
+      size_t pos = tmpl.parts.front().size();
+      const size_t end_limit = text.size() - tmpl.parts.back().size();
+      if (pos > end_limit) continue;
+      std::array<std::string_view, 8> captured{};
+      bool ok = true;
+      for (size_t j = 1; j < tmpl.parts.size(); ++j) {
+        const std::string_view lit = tmpl.parts[j];
+        size_t next_pos = end_limit;
+        if (j + 1 < tmpl.parts.size()) {
+          next_pos = text.find(lit, pos);
+          if (next_pos == std::string_view::npos || next_pos + lit.size() > end_limit) {
+            ok = false;
+            break;
+          }
+        }
+        const size_t arg_len = next_pos - pos;
+        if (arg_len == 0 || arg_len > 96) {
+          ok = false;
+          break;
+        }
+        if (tmpl.slots[j - 1] >= 1) {
+          for (size_t k = 0; k < arg_len; ++k) {
+            const char c = text[pos + k];
+            if (c < '0' || c > '9') { ok = false; break; }
+          }
+          if (!ok) break;
+        }
+        captured[j - 1] = text.substr(pos, arg_len);
+        pos = next_pos + lit.size();
+      }
+      if (!ok) continue;
+      const auto& r = eng_[tmpl.eng_idx];
+      const std::string_view zh = Blob(r.off, r.len);
+      if (zh.empty()) continue;
+      std::string filled;
+      filled.reserve(zh.size() + 64);
+      size_t next_a = 0;
+      std::array<size_t, 10> next_num{};
+      for (size_t p = 0; p < zh.size();) {
+        if (zh[p] == '~') {
+          const size_t close = zh.find('~', p + 1);
+          if (close != std::string_view::npos && close > p + 1) {
+            const std::string_view body = zh.substr(p + 1, close - p - 1);
+            if (body == "a") {
+              size_t match = tmpl.slots.size();
+              for (size_t s = next_a; s < tmpl.slots.size(); ++s) {
+                if (tmpl.slots[s] == 0) { match = s; break; }
+              }
+              if (match < tmpl.slots.size()) {
+                filled.append(captured[match]);
+                next_a = match + 1;
+                p = close + 1;
+                continue;
+              }
+            } else if (body.size() == 1 && body[0] >= '1' && body[0] <= '9') {
+              const uint8_t slot = uint8_t(body[0] - '0');
+              size_t match = tmpl.slots.size();
+              for (size_t s = next_num[slot]; s < tmpl.slots.size(); ++s) {
+                if (tmpl.slots[s] == slot) { match = s; break; }
+              }
+              if (match == tmpl.slots.size()) {
+                for (size_t s = 0; s < tmpl.slots.size(); ++s) {
+                  if (tmpl.slots[s] == slot) { match = s; break; }
+                }
+              }
+              if (match < tmpl.slots.size()) {
+                filled.append(captured[match]);
+                next_num[slot] = match + 1;
+                p = close + 1;
+                continue;
+              }
+            }
+          }
+          const size_t stop = close == std::string_view::npos ? zh.size() : close + 1;
+          filled.append(zh.substr(p, stop - p));
+          p = stop;
+          continue;
+        }
+        filled += zh[p];
+        ++p;
+      }
+      storage = std::move(filled);
+      return Entry{text, storage, r.key_hash, r.table_idx};
     }
     return std::nullopt;
   }
@@ -292,7 +412,68 @@ class Data {
           std::pair(keys_[i].table_idx, keys_[i].hash)) return false;
     for (size_t i = 1; i < eng_strings_.size(); ++i)
       if (!(eng_strings_[i-1] < eng_strings_[i])) return false;
+    BuildTemplates();
     return true;
+  }
+
+  struct TemplateEntry {
+    uint32_t eng_idx = 0;
+    uint32_t literal_bytes = 0;
+    std::vector<std::string_view> parts;
+    std::vector<uint8_t> slots;  // 0 = ~a~, 1..9 = ~1~..~9~
+  };
+
+  void BuildTemplates() {
+    for (uint32_t i = 0; i < eng_strings_.size(); ++i) {
+      const std::string_view s = eng_strings_[i];
+      if (s.find('~') == std::string_view::npos) continue;
+      TemplateEntry entry;
+      entry.eng_idx = i;
+      size_t lit_start = 0;
+      size_t max_part = 0;
+      for (size_t p = 0; p < s.size();) {
+        if (s[p] == '~') {
+          const size_t close = s.find('~', p + 1);
+          if (close != std::string_view::npos && close > p + 1) {
+            const std::string_view body = s.substr(p + 1, close - p - 1);
+            int slot = -1;
+            if (body == "a") slot = 0;
+            else if (body.size() == 1 && body[0] >= '1' && body[0] <= '9')
+              slot = body[0] - '0';
+            if (slot >= 0) {
+              if (entry.slots.size() >= 8) {
+                entry.slots.clear();
+                break;
+              }
+              const std::string_view part = s.substr(lit_start, p - lit_start);
+              entry.parts.push_back(part);
+              entry.literal_bytes += uint32_t(part.size());
+              max_part = std::max(max_part, part.size());
+              entry.slots.push_back(uint8_t(slot));
+              lit_start = close + 1;
+              p = close + 1;
+              continue;
+            }
+          }
+          p = (close == std::string_view::npos) ? s.size() : close + 1;
+          continue;
+        }
+        ++p;
+      }
+      if (entry.slots.empty()) continue;
+      const std::string_view tail = s.substr(lit_start);
+      entry.parts.push_back(tail);
+      entry.literal_bytes += uint32_t(tail.size());
+      max_part = std::max(max_part, tail.size());
+      if (entry.literal_bytes >= 10 && max_part >= 4 &&
+          (entry.parts.front().size() >= 3 || entry.parts.back().size() >= 3)) {
+        templates_.push_back(std::move(entry));
+      }
+    }
+    std::sort(templates_.begin(), templates_.end(),
+              [](const TemplateEntry& a, const TemplateEntry& b) {
+                return a.literal_bytes > b.literal_bytes;
+              });
   }
 
   std::vector<uint8_t> storage_;
@@ -303,6 +484,7 @@ class Data {
   std::vector<KeyRecord> keys_;
   std::vector<EngRecord> eng_;
   std::vector<std::string_view> eng_strings_;
+  std::vector<TemplateEntry> templates_;
   std::span<const uint8_t> blob_;
 };
 
@@ -387,6 +569,8 @@ inline Token NextToken(std::string_view text, size_t& pos, const Data* data = nu
   return t;
 }
 
+enum class AlignMode : uint8_t { kCenter = 0, kLeft = 1, kRight = 2 };
+
 // A replacement run driving the native font renderer.
 struct Run {
   std::string_view text;
@@ -394,10 +578,65 @@ struct Run {
   float retail_y = 0;        // retail f2 (line y anchor passed to sub_821F1EE0)
   bool drawn = false;
   unsigned drawn_glyphs = 0;
-  bool left_align = false;   // wrapped line fragment: anchor at box left edge
+  AlignMode align = AlignMode::kCenter;
   uint32_t guest_source = 0; // PPU address of the English source record
   uint32_t guest_source_len = 0;
+  bool subtitle = false;
+  bool direct_dlc = false;
 };
+
+// Localized DLC text uses the same font records as the base Chinese pack.
+// Accept only complete pairs with available ink so English and unsupported
+// encodings stay on the retail path.
+inline bool IsDlcChinese(std::string_view text, const Data& data) {
+  bool chinese = false;
+  for (size_t p = 0; p < text.size();) {
+    const Token token = NextToken(text, p, &data);
+    if (token.kind == TokenKind::kEnd || !token.bytes) return false;
+    if (token.kind == TokenKind::kAscii && token.byte >= kLeadBase) return false;
+    if (token.kind == TokenKind::kChinese) {
+      if (!data.ink(token.glyph)) return false;
+      chinese = true;
+    }
+  }
+  return chinese;
+}
+
+inline bool ContainsTokenSpan(std::string_view text, std::string_view span) {
+  for (size_t p = 0; p < text.size();) {
+    if (text.substr(p).starts_with(span)) {
+      const size_t end = p + span.size();
+      while (p < end) {
+        const Token token = NextToken(text, p);
+        if (!token.bytes) return false;
+      }
+      return p == end;
+    }
+    const Token token = NextToken(text, p);
+    if (!token.bytes) return false;
+  }
+  return false;
+}
+
+// Retail prefixes spoken dialogue with ~z~ before it splits the lines.
+inline bool IsSubtitleText(std::string_view submitted) {
+  const size_t first = submitted.find_first_not_of(' ');
+  return first != std::string_view::npos && submitted.substr(first).starts_with("~z~");
+}
+
+inline float SubtitleLineLeft(float width) {
+  return (1.0f - width) * 0.5f;
+}
+
+// Expanding a line's fitting budget must never move its retail anchor.
+// In particular, short centered HUD messages do not start at the left
+// edge of the wider subtitle area.
+inline float AnchoredLineLeft(AlignMode align, float x, float retail_width,
+                              float drawn_width) {
+  if (align == AlignMode::kLeft || !(retail_width > 0.0f)) return x;
+  const float delta = retail_width - drawn_width;
+  return x + (align == AlignMode::kRight ? delta : delta * 0.5f);
+}
 
 inline thread_local Run* drawing = nullptr;
 inline thread_local uint32_t batch_start = 0;
@@ -406,12 +645,16 @@ inline thread_local uint32_t batch_start = 0;
 // into line fragments; the batch layer then only ever sees the fragments
 // (e.g. "The circle around the radar"), so whole-string lookup fails for any
 // wrapped text (help box / tutorial hint / long subtitles). Remembering the
-// full submitted strings lets a fragment be traced back to its full entry and
-// its proportional slice of the Chinese translation.
+// full submitted strings and their retail justification lets both wrapped
+// fragments and single-line menus align to their exact retail anchor.
 namespace detail {
+struct RecentItem {
+  std::string text;
+  uint8_t justify = 0;
+};
 struct RecentTexts {
   std::mutex mutex;
-  std::array<std::string, 24> items;
+  std::array<RecentItem, 48> items;
   size_t next = 0;
   size_t count = 0;
 };
@@ -421,13 +664,18 @@ inline RecentTexts& RecentStorage() {
 }
 }  // namespace detail
 
-inline void RememberSubmitted(std::string_view text) {
+inline void RememberSubmitted(std::string_view text, uint8_t justify = 0) {
   if (text.empty() || text.size() > 2048) return;
   auto& s = detail::RecentStorage();
   std::lock_guard<std::mutex> lock(s.mutex);
-  for (size_t i = 0; i < s.count; ++i)
-    if (s.items[i] == text) return;  // already remembered
-  s.items[s.next].assign(text.data(), text.size());
+  for (size_t i = 0; i < s.count; ++i) {
+    if (s.items[i].text == text) {
+      s.items[i].justify = justify;
+      return;
+    }
+  }
+  s.items[s.next].text.assign(text.data(), text.size());
+  s.items[s.next].justify = justify;
   s.next = (s.next + 1) % s.items.size();
   if (s.count < s.items.size()) ++s.count;
 }
@@ -440,9 +688,27 @@ inline std::vector<std::string> RecentSubmitted() {
   const size_t cap = s.items.size();
   for (size_t i = 0; i < s.count; ++i) {
     const size_t idx = (s.next + cap - 1 - i) % cap;
-    out.push_back(s.items[idx]);
+    out.push_back(s.items[idx].text);
   }
   return out;
+}
+
+inline bool LookupSubmittedJustify(std::string_view text, uint8_t& out_justify) {
+  if (text.empty()) return false;
+  auto& s = detail::RecentStorage();
+  std::lock_guard<std::mutex> lock(s.mutex);
+  const size_t cap = s.items.size();
+  for (size_t i = 0; i < s.count; ++i) {
+    const size_t idx = (s.next + cap - 1 - i) % cap;
+    std::string_view candidate = s.items[idx].text;
+    while (!candidate.empty() && candidate.front() == ' ') candidate.remove_prefix(1);
+    while (!candidate.empty() && candidate.back() == ' ') candidate.remove_suffix(1);
+    if (candidate == text) {
+      out_justify = s.items[idx].justify;
+      return true;
+    }
+  }
+  return false;
 }
 
 // Number of visible units in an English range: one per visible ASCII byte,
@@ -463,12 +729,46 @@ inline size_t VisibleUnits(std::string_view s, size_t from, size_t to,
   return units;
 }
 
+inline std::vector<std::string_view> SplitForceWrapSegments(std::string_view text,
+                                                        const Data* data = nullptr) {
+  std::vector<std::string_view> segs;
+  size_t seg_start = 0;
+  for (size_t p = 0; p < text.size();) {
+    const size_t before = p;
+    const Token t = NextToken(text, p, data);
+    if (t.kind == TokenKind::kEnd || !t.bytes) break;
+    if (t.force_wrap) {
+      segs.push_back(text.substr(seg_start, before - seg_start));
+      seg_start = p;
+    }
+  }
+  segs.push_back(text.substr(seg_start));
+  return segs;
+}
+
 // Chinese slice corresponding to an English visible range [begin, end) inside
 // `full_english`. Cuts only on token boundaries so a double byte is never
 // split, and keeps '~' commands attached to the surrounding text.
 inline std::string SliceChinese(std::string_view full_english,
                                 std::string_view chinese,
                                 size_t begin, size_t end, const Data& data) {
+  const auto en_segs = SplitForceWrapSegments(full_english, &data);
+  if (en_segs.size() > 1) {
+    const auto zh_segs = SplitForceWrapSegments(chinese, &data);
+    if (en_segs.size() == zh_segs.size()) {
+      for (size_t i = 0; i < en_segs.size(); ++i) {
+        const size_t seg_off = size_t(en_segs[i].data() - full_english.data());
+        const size_t seg_end = seg_off + en_segs[i].size();
+        if (begin >= seg_off && end <= seg_end) {
+          const size_t seg_vis = VisibleUnits(en_segs[i], 0, en_segs[i].size(), &data);
+          const size_t sub_vis =
+              VisibleUnits(en_segs[i], begin - seg_off, end - seg_off, &data);
+          if (seg_vis > 0 && sub_vis == seg_vis) return std::string(zh_segs[i]);
+          return SliceChinese(en_segs[i], zh_segs[i], begin - seg_off, end - seg_off, data);
+        }
+      }
+    }
+  }
   const size_t total = VisibleUnits(full_english, 0, full_english.size(), &data);
   if (!total) return {};
   const size_t before =

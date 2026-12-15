@@ -104,6 +104,27 @@ blocks of the three retail font atlases. The native build stages
 pack leaves the option unavailable. Keep generated files and APKs containing
 these resources local.
 
+For Xbox 360 episodes already localized by 一串猫, include each translated
+`american.gxt` when building the pack. The additional files supply glyph
+indices for the same font dictionary. The game still reads episode text from
+the installed episode. Use the original English GXT for `$us` as above.
+
+```powershell
+python -B tools/android/pack_zh_full.py --zh-root "$zh" --us-gxt "$us" --raw out/zh_fonts.raw `
+    --dlc-gxt "$dlc/TLAD/common/text/american.gxt" `
+    --dlc-gxt "$dlc/TBOGT/common/text/american.gxt"
+```
+
+Set `$dlc` to the parent directory of the two extracted episodes. Omit either
+argument if only one localized episode is available. Rebuild and stage the pack
+before packaging the APK. Keep the base game archives in English.
+
+For a source archive with all dependency patches already applied, configure
+CMake with `-DLIBERTY_VERIFY_PATCHES_ONLY=ON` to check every patched file
+against the manifest without running submodule setup. Rebuild `rexruntime`
+when changing the XMem patch. A stale decoder that inserts padding after an
+odd raw block can stall TBoGT while streaming `jersey/nj_02.img`.
+
 ### Offline checks
 
 ```powershell

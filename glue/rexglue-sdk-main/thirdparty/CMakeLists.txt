@@ -121,9 +121,10 @@ target_include_directories(aes128 PUBLIC
 # Suppress warnings in third-party C code
 target_compile_options(aes128 PRIVATE -w)
 
-# libmspack - LZX decompression (only lzxd.c needed for XEX decompression)
-# Uses cabextract version which has all needed headers in one place
-set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/cabextract/mspack")
+# Use the source and headers patched by libmspack-xmem together. On Windows
+# cabextract/mspack may be a stale copy instead of a link. A padded raw block
+# consumes the next XMem header and stalls the title's resource loader.
+set(MSPACK_DIR "${CMAKE_CURRENT_SOURCE_DIR}/libmspack/libmspack/mspack")
 add_library(mspack STATIC
     ${MSPACK_DIR}/lzxd.c
 )

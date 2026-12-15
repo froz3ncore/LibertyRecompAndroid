@@ -122,8 +122,19 @@ extern "C" void sub_821F6E38(PPCContext& ctx, uint8_t* base) {
   if (base && ctx.r5.u32) {
     const auto text = FingerprintGuestText(base, ctx.r5.u32);
     if (text.length > 0 && text.length <= 2048) {
-      gta4::zh_full::RememberSubmitted(std::string_view(
-          reinterpret_cast<const char*>(GuestPointer(base, ctx.r5.u32)), text.length));
+      uint8_t justify = 0;
+      constexpr uint32_t kStateIndex = 0x82A935A4;
+      constexpr uint32_t kStates = 0x82B9A118;
+      uint32_t channel = LoadGuestU32(base, kStateIndex);
+      if (channel == UINT32_MAX && ctx.r13.u32) {
+        const uint32_t tls = LoadGuestU32(base, ctx.r13.u32);
+        if (tls && tls <= UINT32_MAX - 12) channel = (LoadGuestU32(base, tls + 8) >> 2) & 1;
+      }
+      if (channel <= 1) justify = uint8_t(LoadGuestU32(base, kStates + channel * 68 + 16) & 3u);
+      gta4::zh_full::RememberSubmitted(
+          std::string_view(reinterpret_cast<const char*>(GuestPointer(base, ctx.r5.u32)),
+                           text.length),
+          justify);
     }
   }
   GTA4_TouchObserveHudSubmit(ctx, base);

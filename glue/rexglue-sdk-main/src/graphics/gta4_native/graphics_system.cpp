@@ -1,6 +1,8 @@
 #include <rex/graphics/gta4_native/fusion_tone_lut.h>
 #include <rex/graphics/gta4_native/modern_effect_constants.h>
+#include <rex/perf/counter.h>
 #include "core/font_atlas.h"
+#include <rex/graphics/gta4_native/zh_full.h>
 #include "native_profile_labels.h"
 #include "graphics_system.h"
 #if defined(__ANDROID__)
@@ -5721,23 +5723,35 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
     }
   }
 
-  const bool stock_font_shape = info.format == xenos::TextureFormat::k_DXT4_5 &&
+  const bool single_mip = info.mip_min_level == 0 && info.mip_max_level == 0;
+  const bool stock_font_shape = single_mip &&
+                                info.format == xenos::TextureFormat::k_DXT4_5 &&
                                 info.width + 1 == kStockFontAtlasExtent &&
-                                info.height + 1 == kStockFontAtlasExtent &&
-                                info.mip_min_level == 0 && info.mip_max_level == 0;
+                                info.height + 1 == kStockFontAtlasExtent;
+  // Both localized episode dictionaries use these shapes for permanent font1
+  // and font3. Their Latin mapping matches the base atlas.
+  const bool localized_font1_shape = single_mip &&
+                                     info.format == xenos::TextureFormat::k_DXT4_5 &&
+                                     info.width + 1 == 128 && info.height + 1 == 256;
+  const bool localized_font3_shape = single_mip &&
+                                     info.format == xenos::TextureFormat::k_DXT5A &&
+                                     info.width + 1 == 2048 && info.height + 1 == 2048;
   // Font ids only matter for atlas-shaped textures; skip the extra lock for
   // every other texture of every draw. A font-id handle captured with another
   // shape just misses the font identity check and takes the full path.
   uint32_t vector_font_id = 0;
-  if (stock_font_shape) {
+  if (stock_font_shape || localized_font1_shape || localized_font3_shape) {
     auto lock = LockWithSpin(texture_resource_mutex_);
     const auto font = vector_font_ids_.find(handle);
     if (font != vector_font_ids_.end()) {
       vector_font_id = font->second;
     }
   }
+  const bool localized_font = ((localized_font1_shape && vector_font_id == 1) ||
+                               (localized_font3_shape && vector_font_id == 3)) &&
+                              gta4::zh_full::Data::Load();
   std::optional<size_t> vector_font_index;
-  if (REXCVAR_GET(gta4_native_vector_fonts) && stock_font_shape) {
+  if (REXCVAR_GET(gta4_native_vector_fonts) && (stock_font_shape || localized_font)) {
     switch (vector_font_id) {
       case 1:
         vector_font_index = 0;
@@ -6114,7 +6128,9 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
   VectorFontSet vector_font_set = VectorFontSet::kGta4;
   const VectorFontAtlas* vector_font = nullptr;
   if (vector_font_index) {
-    vector_font_set = SelectVectorFontSet(*vector_font_index, stock_identity_hash);
+    if (!localized_font) {
+      vector_font_set = SelectVectorFontSet(*vector_font_index, stock_identity_hash);
+    }
     vector_font = FindVectorFontAtlas(vector_font_set, *vector_font_index);
     if (ShouldTraceVectorFonts()) {
       REXLOG_INFO(
@@ -38045,6 +38061,22 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
                          submitted_frame, current_frame_.size());
           }
         }
+#ifdef REXGLUE_ENABLE_PERF_COUNTERS
+        if (presenter_written) {
+          static uint64_t last_perf_frame_tick = 0;
+          const uint64_t now = rex::chrono::Clock::QueryHostTickCount();
+          if (last_perf_frame_tick && now > last_perf_frame_tick) {
+            const uint64_t freq = rex::chrono::Clock::QueryHostTickFrequency();
+            const int64_t dt_us =
+                static_cast<int64_t>((now - last_perf_frame_tick) * 1000000 / freq);
+            PROFILE_FRAME_TIME_US(dt_us);
+            PROFILE_FPS((freq + (now - last_perf_frame_tick) / 2) / (now - last_perf_frame_tick));
+          }
+          last_perf_frame_tick = now;
+          PERF_counter_set(kDrawCalls, static_cast<int64_t>(current_frame_.size()));
+          rex::perf::Profiler::Flip();
+        }
+#endif
         return presenter_written;
       },
       ui::GuestOutputProvenance{

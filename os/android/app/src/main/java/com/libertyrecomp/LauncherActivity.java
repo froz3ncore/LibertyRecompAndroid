@@ -80,9 +80,23 @@ public class LauncherActivity extends Activity {
     private static final int SOURCE_UPDATE = 1;
     private static final int SOURCE_TLAD = 2;
     private static final int SOURCE_TBOGT = 3;
-    private static final String[] SOURCE_LABELS = {
-            "Base game (disc image .iso)", "Title Update 8", "The Lost and Damned (optional)",
-            "The Ballad of Gay Tony (optional)"};
+    private static boolean isZh() {
+        String lang = Locale.getDefault().getLanguage();
+        return lang != null && lang.startsWith("zh");
+    }
+
+    private static String tr(String zh, String en) {
+        return isZh() ? zh : en;
+    }
+
+    private static String[] sourceLabels() {
+        return new String[] {
+                tr("本体游戏（光盘镜像 .iso）", "Base game (disc image .iso)"),
+                tr("Title Update 8（升级补丁）", "Title Update 8"),
+                tr("失落与诅咒 TLAD（可选 DLC）", "The Lost and Damned (optional)"),
+                tr("夜生活之曲 TBoGT（可选 DLC）", "The Ballad of Gay Tony (optional)")
+        };
+    }
 
     private File mDataRoot;
     private RadioGroup mDrivers;
@@ -258,13 +272,13 @@ public class LauncherActivity extends Activity {
         playParams.topMargin = dp(18);
         left.addView(mPlay, playParams);
 
-        Button debugPlay = button("Play (Debug Log)", false);
+        Button debugPlay = button(tr("启动游戏（调试日志）", "Play (Debug Log)"), false);
         debugPlay.setOnClickListener(v -> play(true));
         LinearLayout.LayoutParams debugParams = new LinearLayout.LayoutParams(dp(260), dp(44));
         debugParams.topMargin = dp(10);
         left.addView(debugPlay, debugParams);
 
-        Button graphics = button("Graphics settings", false);
+        Button graphics = button(tr("画面与运行设置", "Graphics & tuning settings"), false);
         graphics.setOnClickListener(v -> showGraphicsSettings());
         LinearLayout.LayoutParams graphicsParams = new LinearLayout.LayoutParams(dp(260), dp(44));
         graphicsParams.topMargin = dp(10);
@@ -274,19 +288,22 @@ public class LauncherActivity extends Activity {
         mGraphicsSummary.setGravity(Gravity.CENTER);
         left.addView(mGraphicsSummary, matchWrap(dp(4)));
 
-        Button perfTest = button("Performance test settings", false);
+        Button perfTest = button(tr("性能测试实验选项", "Performance test settings"), false);
         perfTest.setOnClickListener(v -> showPerformanceTestSettings());
         LinearLayout.LayoutParams perfParams = new LinearLayout.LayoutParams(dp(260), dp(44));
         perfParams.topMargin = dp(10);
         left.addView(perfTest, perfParams);
 
-        TextView debugNote = text("The debug log is saved to Android/data/" + getPackageName()
-                + "/files/" + DebugLog.DIRECTORY + "/. Attach the newest one when you open an issue "
-                + "on GitHub.", 11, R.color.picker_muted);
+        TextView debugNote = text(tr(
+                "调试日志保存于 Android/data/" + getPackageName() + "/files/" + DebugLog.DIRECTORY + "/。",
+                "The debug log is saved to Android/data/" + getPackageName()
+                        + "/files/" + DebugLog.DIRECTORY + "/. Attach the newest one when you open an issue "
+                        + "on GitHub."), 11, R.color.picker_muted);
         debugNote.setGravity(Gravity.CENTER);
         left.addView(debugNote, matchWrap(dp(6)));
 
-        TextView hint = text("A: select   B: back   Start: play", 12, R.color.picker_muted);
+        TextView hint = text(tr("A：选择   B：返回   Start：开始游戏", "A: select   B: back   Start: play"),
+                12, R.color.picker_muted);
         hint.setGravity(Gravity.CENTER);
         left.addView(hint, matchWrap(dp(10)));
 
@@ -305,11 +322,11 @@ public class LauncherActivity extends Activity {
         right.setPadding(dp(16), dp(12), dp(16), dp(12));
         right.setBackground(rounded(color(R.color.picker_card), dp(10)));
 
-        TextView title = text("Vulkan driver", 18, R.color.picker_text);
+        TextView title = text(tr("Vulkan 驱动", "Vulkan driver"), 18, R.color.picker_text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         right.addView(title);
-        right.addView(text("Applied the next time you press Play.", 12, R.color.picker_muted),
-                matchWrap(dp(2)));
+        right.addView(text(tr("将在下次点击 Play 时生效。", "Applied the next time you press Play."),
+                12, R.color.picker_muted), matchWrap(dp(2)));
 
         mDrivers = new RadioGroup(this);
         mDrivers.setOnCheckedChangeListener((group, id) -> onDriverChecked(id));
@@ -320,19 +337,22 @@ public class LauncherActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button importZip = button("Import driver (.zip)", false);
+        Button importZip = button(tr("导入驱动 (.zip)", "Import driver (.zip)"), false);
         importZip.setOnClickListener(v -> pickDriverZip());
         actions.addView(importZip, new LinearLayout.LayoutParams(0, dp(48), 1f));
-        mRemove = button("Remove", false);
+        mRemove = button(tr("移除", "Remove"), false);
         mRemove.setOnClickListener(v -> removeSelectedDriver());
         LinearLayout.LayoutParams removeParams = new LinearLayout.LayoutParams(dp(120), dp(48));
         removeParams.leftMargin = dp(10);
         actions.addView(mRemove, removeParams);
         right.addView(actions, matchWrap(dp(12)));
 
-        right.addView(text("Turnip packages for AdrenoTools (a zip with a .so and meta.json) "
-                + "work here. The game needs Vulkan 1.2; if a driver cannot start, the game "
-                + "falls back to the device's own driver.", 12, R.color.picker_muted),
+        right.addView(text(tr(
+                "支持 AdrenoTools 驱动包（含 .so 与 meta.json 的 zip）。游戏需要 Vulkan 1.2；"
+                        + "若选定驱动无法启动，将自动回落到设备系统驱动。",
+                "Turnip packages for AdrenoTools (a zip with a .so and meta.json) "
+                        + "work here. The game needs Vulkan 1.2; if a driver cannot start, the game "
+                        + "falls back to the device's own driver."), 12, R.color.picker_muted),
                 matchWrap(dp(10)));
 
         LinearLayout column = new LinearLayout(this);
@@ -373,7 +393,7 @@ public class LauncherActivity extends Activity {
         boolean installedNow = mInstallerReady ? mInstalled
                 : installed != null && installed.length > 0;
         if (installedNow) {
-            mStatus.setText("Game installed. Press Play.");
+            mStatus.setText(tr("游戏已安装，点击 Play 开始游玩。", "Game installed. Press Play."));
         } else {
             File[] sources = new File(mDataRoot, "install").listFiles();
             boolean disc = false;
@@ -384,10 +404,12 @@ public class LauncherActivity extends Activity {
                 else update = true;
             }
             if (disc && update) {
-                mStatus.setText("Game files found in install/. Press Install on the right.");
+                mStatus.setText(tr("已在 install/ 检测到游戏文件，请在右侧点击安装。",
+                        "Game files found in install/. Press Install on the right."));
             } else {
-                mStatus.setText("Game not installed. Choose the disc image and Title Update 8 "
-                        + "on the right and press Install.");
+                mStatus.setText(tr("游戏尚未安装，请在右侧选择光盘镜像与 TU8 后点击安装。",
+                        "Game not installed. Choose the disc image and Title Update 8 "
+                                + "on the right and press Install."));
             }
         }
         String result = null;
@@ -402,7 +424,8 @@ public class LauncherActivity extends Activity {
             }
         } catch (IOException ignored) {
         }
-        mLastLaunch.setText(result != null ? "Last launch failed: " + result : "");
+        mLastLaunch.setText(result != null
+                ? tr("上次启动失败：", "Last launch failed: ") + result : "");
         mLastLaunch.setVisibility(result != null ? View.VISIBLE : View.GONE);
     }
 
@@ -420,18 +443,18 @@ public class LauncherActivity extends Activity {
         android.graphics.drawable.GradientDrawable background = rounded(0x33FF5A5A, dp(10));
         background.setStroke(dp(2), 0xFFFF5A5A);
         mCrashCard.setBackground(background);
-        TextView title = text("The game crashed - a crash report was saved", 15,
-                R.color.picker_text);
+        TextView title = text(tr("游戏崩溃 —— 已保存崩溃报告",
+                "The game crashed - a crash report was saved"), 15, R.color.picker_text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         mCrashCard.addView(title);
         mCrashText = text("", 12, R.color.picker_muted);
         mCrashCard.addView(mCrashText, matchWrap(dp(4)));
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        Button share = button("Share report", false);
+        Button share = button(tr("分享报告", "Share report"), false);
         share.setOnClickListener(v -> shareCrash());
         actions.addView(share, new LinearLayout.LayoutParams(0, dp(44), 1f));
-        Button dismiss = button("Dismiss", false);
+        Button dismiss = button(tr("忽略", "Dismiss"), false);
         dismiss.setOnClickListener(v -> {
             if (mCrash != null) CrashReports.dismiss(this, mCrash);
             mCrash = null;
@@ -454,10 +477,11 @@ public class LauncherActivity extends Activity {
                     mCrashCard.setVisibility(View.GONE);
                     return;
                 }
-                mCrashText.setText(report.headline + "\n\nSaved to Android/data/" + getPackageName()
-                        + "/files/crash_reports/" + report.file.getName()
-                        + "\nPlease attach it to an issue on GitHub (vaduur/LibertyRecompAndroid), "
-                        + "or press Share report to send it from here.");
+                mCrashText.setText(report.headline + tr("\n\n已保存至 Android/data/", "\n\nSaved to Android/data/")
+                        + getPackageName() + "/files/crash_reports/" + report.file.getName()
+                        + tr("\n可点击「分享报告」导出，或在 GitHub 提交 issue 时附上该文件。",
+                        "\nPlease attach it to an issue on GitHub (vaduur/LibertyRecompAndroid), "
+                                + "or press Share report to send it from here."));
                 mCrashCard.setVisibility(View.VISIBLE);
             });
         }, "CrashReports").start();
@@ -483,8 +507,8 @@ public class LauncherActivity extends Activity {
     private boolean mInstallerReady;
     private boolean mInstalled;
     private boolean mExpanded;
-    private final String[] mSources = new String[SOURCE_LABELS.length];
-    private final TextView[] mSourceValues = new TextView[SOURCE_LABELS.length];
+    private final String[] mSources = new String[4];
+    private final TextView[] mSourceValues = new TextView[4];
     private Installer.Inspection mInspection;
     private boolean mInspecting;
     private TextView mInstallTitle;
@@ -505,13 +529,13 @@ public class LauncherActivity extends Activity {
         card.setPadding(dp(16), dp(12), dp(16), dp(12));
         card.setBackground(rounded(color(R.color.picker_card), dp(10)));
 
-        mInstallTitle = text("Game", 18, R.color.picker_text);
+        mInstallTitle = text(tr("游戏", "Game"), 18, R.color.picker_text);
         mInstallTitle.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(mInstallTitle);
-        mInstallNote = text("Checking the installation...", 12, R.color.picker_muted);
+        mInstallNote = text(tr("正在检查安装状态...", "Checking the installation..."), 12, R.color.picker_muted);
         card.addView(mInstallNote, matchWrap(dp(2)));
 
-        mExpand = button("Reinstall or add episodes", false);
+        mExpand = button(tr("重新安装或添加资料片", "Reinstall or add episodes"), false);
         mExpand.setOnClickListener(v -> {
             mExpanded = true;
             refreshInstall();
@@ -525,11 +549,12 @@ public class LauncherActivity extends Activity {
         mSourceRows = new LinearLayout(this);
         mSourceRows.setOrientation(LinearLayout.VERTICAL);
         mInstallBody.addView(mSourceRows, matchWrap(0));
-        for (int i = 0; i < SOURCE_LABELS.length; ++i) {
+        String[] sourceLabels = sourceLabels();
+        for (int i = 0; i < sourceLabels.length; ++i) {
             final int index = i;
-            TextView label = text(SOURCE_LABELS[i], 14, R.color.picker_text);
+            TextView label = text(sourceLabels[i], 14, R.color.picker_text);
             mSourceRows.addView(label, matchWrap(dp(12)));
-            mSourceValues[i] = text("Not selected", 12, R.color.picker_muted);
+            mSourceValues[i] = text(tr("未选择", "Not selected"), 12, R.color.picker_muted);
             mSourceRows.addView(mSourceValues[i], matchWrap(dp(2)));
             if (i == SOURCE_GAME) {
                 mInspectionText = text("", 12, R.color.picker_muted);
@@ -537,10 +562,10 @@ public class LauncherActivity extends Activity {
             }
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
-            Button choose = button("Choose file...", false);
+            Button choose = button(tr("选择文件...", "Choose file..."), false);
             choose.setOnClickListener(v -> chooseSource(index));
             row.addView(choose, new LinearLayout.LayoutParams(0, dp(44), 1f));
-            Button clear = button("Clear", false);
+            Button clear = button(tr("清除", "Clear"), false);
             clear.setOnClickListener(v -> setSource(index, null));
             LinearLayout.LayoutParams clearParams = new LinearLayout.LayoutParams(dp(100), dp(44));
             clearParams.leftMargin = dp(10);
@@ -556,23 +581,26 @@ public class LauncherActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setOrientation(LinearLayout.HORIZONTAL);
-        mInstall = button("Install", true);
+        mInstall = button(tr("开始安装", "Install"), true);
         mInstall.setOnClickListener(v -> startInstall());
         actions.addView(mInstall, new LinearLayout.LayoutParams(0, dp(52), 1f));
-        mCancelInstall = button("Cancel", false);
+        mCancelInstall = button(tr("取消", "Cancel"), false);
         mCancelInstall.setOnClickListener(v -> {
             Installer.cancel();
-            mProgressText.setText("Cancelling...");
+            mProgressText.setText(tr("正在取消...", "Cancelling..."));
         });
         LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(dp(120), dp(52));
         cancelParams.leftMargin = dp(10);
         actions.addView(mCancelInstall, cancelParams);
         mInstallBody.addView(actions, matchWrap(dp(12)));
 
-        mInstallBody.addView(text("Files can be picked anywhere on the device storage or an "
-                + "SD card (the app asks for file access once). Alternatively copy them into "
-                + "Android/data/" + getPackageName() + "/files/install/ - they are picked up "
-                + "automatically.", 12, R.color.picker_muted), matchWrap(dp(10)));
+        mInstallBody.addView(text(tr(
+                "可从机身存储或 SD 卡任意位置选取文件（首次会请求文件访问权限），也可直接复制到 Android/data/"
+                        + getPackageName() + "/files/install/ 目录自动识别。",
+                "Files can be picked anywhere on the device storage or an "
+                        + "SD card (the app asks for file access once). Alternatively copy them into "
+                        + "Android/data/" + getPackageName() + "/files/install/ - they are picked up "
+                        + "automatically."), 12, R.color.picker_muted), matchWrap(dp(10)));
         card.addView(mInstallBody, matchWrap(0));
         return card;
     }
@@ -580,10 +608,13 @@ public class LauncherActivity extends Activity {
     /** Re-reads the installation state and the install/ folder, then redraws. */
     private void refreshInstall() {
         if (!mInstallerReady) {
-            mInstallTitle.setText("Game");
-            mInstallNote.setText(Installer.loadError() == null ? "Checking the installation..."
-                    : "The installer is unavailable (" + Installer.loadError() + "). The game "
-                    + "installs itself on Play from the install/ folder.");
+            mInstallTitle.setText(tr("游戏", "Game"));
+            mInstallNote.setText(Installer.loadError() == null
+                    ? tr("正在检查安装状态...", "Checking the installation...")
+                    : tr("安装器不可用（", "The installer is unavailable (")
+                    + Installer.loadError()
+                    + tr("）。点击 Play 后将尝试从 install/ 目录自动安装。",
+                    "). The game installs itself on Play from the install/ folder."));
             mExpand.setVisibility(View.GONE);
             mInstallBody.setVisibility(View.GONE);
             return;
@@ -605,21 +636,23 @@ public class LauncherActivity extends Activity {
 
     private void updateInstallViews(String reason) {
         boolean running = Installer.running();
-        mInstallTitle.setText(mInstalled ? "Game installed" : "Install the game");
+        mInstallTitle.setText(mInstalled ? tr("游戏已安装", "Game installed") : tr("安装游戏", "Install the game"));
         mInstallNote.setText(mInstalled
-                ? "GTA IV with Title Update 8 is installed and ready."
-                : "You need your own USA disc image and Title Update 8 (0.0.8.5)."
+                ? tr("GTA IV（含 Title Update 8）已就绪，可随时开始游玩。",
+                        "GTA IV with Title Update 8 is installed and ready.")
+                : tr("需要美版光盘镜像与 Title Update 8（0.0.8.5）。",
+                        "You need your own USA disc image and Title Update 8 (0.0.8.5).")
                         + (reason != null && !reason.equals("not installed")
                         && new File(Installer.installRoot(mDataRoot), "game").exists()
-                        ? "\nCurrent installation: " + reason : ""));
+                        ? tr("\n当前安装状态：", "\nCurrent installation: ") + reason : ""));
         boolean showBody = !mInstalled || mExpanded || running;
         mExpand.setVisibility(showBody ? View.GONE : View.VISIBLE);
         mInstallBody.setVisibility(showBody ? View.VISIBLE : View.GONE);
-        for (int i = 0; i < SOURCE_LABELS.length; ++i) {
-            mSourceValues[i].setText(mSources[i] != null ? mSources[i] : "Not selected");
+        for (int i = 0; i < mSources.length; ++i) {
+            mSourceValues[i].setText(mSources[i] != null ? mSources[i] : tr("未选择", "Not selected"));
         }
         if (mInspecting) {
-            mInspectionText.setText("Checking the disc image...");
+            mInspectionText.setText(tr("正在校验光盘镜像...", "Checking the disc image..."));
             mInspectionText.setTextColor(0xFFFFC840);
         } else if (mInspection != null && mSources[SOURCE_GAME] != null) {
             mInspectionText.setText(mInspection.summary);
@@ -635,7 +668,7 @@ public class LauncherActivity extends Activity {
         boolean canInstall = !running && !mInspecting && (gameReady || episodesOnly);
         mInstall.setEnabled(canInstall);
         mInstall.setAlpha(canInstall ? 1f : 0.4f);
-        mInstall.setText(episodesOnly ? "Install episodes" : "Install");
+        mInstall.setText(episodesOnly ? tr("安装资料片", "Install episodes") : tr("开始安装", "Install"));
         mCancelInstall.setVisibility(running ? View.VISIBLE : View.GONE);
         mSourceRows.setVisibility(running ? View.GONE : View.VISIBLE);
         mInstall.setVisibility(running ? View.GONE : View.VISIBLE);
@@ -691,13 +724,16 @@ public class LauncherActivity extends Activity {
     private void chooseSource(int index) {
         if (!Installer.hasFileAccess(this)) {
             new AlertDialog.Builder(this)
-                    .setTitle("Allow file access")
-                    .setMessage("To read the game files from anywhere on this device, Liberty "
-                            + "Recompiled needs access to all files. Android opens the setting "
-                            + "next; enable it and come back.\n\nWithout it, copy the files into "
-                            + "Android/data/" + getPackageName() + "/files/install/ instead.")
-                    .setPositiveButton("Open setting", (d, w) -> Installer.requestFileAccess(this, 2))
-                    .setNegativeButton("Cancel", null)
+                    .setTitle(tr("授权文件访问", "Allow file access"))
+                    .setMessage(tr(
+                            "为了从设备存储读取游戏文件，需要授予「所有文件访问权限」。点击前往设置授权后返回。\n\n"
+                                    + "也可以直接把文件放进 Android/data/" + getPackageName() + "/files/install/。",
+                            "To read the game files from anywhere on this device, Liberty "
+                                    + "Recompiled needs access to all files. Android opens the setting "
+                                    + "next; enable it and come back.\n\nWithout it, copy the files into "
+                                    + "Android/data/" + getPackageName() + "/files/install/ instead."))
+                    .setPositiveButton(tr("打开设置", "Open setting"), (d, w) -> Installer.requestFileAccess(this, 2))
+                    .setNegativeButton(tr("取消", "Cancel"), null)
                     .show();
             return;
         }
@@ -707,19 +743,21 @@ public class LauncherActivity extends Activity {
         try {
             startActivityForResult(intent, REQUEST_SOURCE + index);
         } catch (Exception e) {
-            toast("No file picker is available on this device.");
+            toast(tr("当前设备没有可用的文件选择器。", "No file picker is available on this device."));
         }
     }
 
     private void onSourcePicked(int index, Uri uri) {
         String path = Installer.pathFromUri(this, uri);
         if (path == null) {
-            toast("This file has no path on the device (cloud storage?). Pick it from the "
-                    + "device storage or an SD card.");
+            toast(tr("该文件没有本地路径（可能是网盘文件），请从机身存储或 SD 卡选择。",
+                    "This file has no path on the device (cloud storage?). Pick it from the "
+                            + "device storage or an SD card."));
             return;
         }
         if (!new File(path).canRead()) {
-            toast("Cannot read " + path + ". Check that file access is allowed.");
+            toast(tr("无法读取 ", "Cannot read ") + path + tr("，请确认文件访问权限。",
+                    ". Check that file access is allowed."));
             return;
         }
         setSource(index, path);
@@ -729,7 +767,7 @@ public class LauncherActivity extends Activity {
         boolean episodesOnly = mSources[SOURCE_GAME] == null;
         if (!Installer.start(mSources[SOURCE_GAME], mSources[SOURCE_UPDATE], mSources[SOURCE_TLAD],
                 mSources[SOURCE_TBOGT], mDataRoot)) {
-            toast("An installation is already running.");
+            toast(tr("安装任务正在进行中。", "An installation is already running."));
             return;
         }
         Log.i(TAG, "installation started" + (episodesOnly ? " (episodes only)" : ""));
@@ -741,19 +779,21 @@ public class LauncherActivity extends Activity {
     private void showInstallProgress() {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         updateInstallViews(null);
-        mInstallTitle.setText("Installing...");
-        mInstallNote.setText("Keep the app open. This takes several minutes.");
+        mInstallTitle.setText(tr("正在安装...", "Installing..."));
+        mInstallNote.setText(tr("请保持应用在前台，完整解包通常需要数分钟。",
+                "Keep the app open. This takes several minutes."));
         long[] progress = Installer.progress();
         long copied = progress[0];
         long total = progress[1];
         mProgress.setProgress(total > 0 ? (int) Math.min(1000, copied * 1000 / total) : 0);
         mProgressText.setText(total > 0
-                ? String.format(Locale.ROOT, "%.1f of %.1f GB (%d%%)", copied / 1e9, total / 1e9,
+                ? String.format(Locale.ROOT, "%.1f / %.1f GB (%d%%)", copied / 1e9, total / 1e9,
                 copied * 100 / total)
-                : "Checking the sources...");
+                : tr("正在校验源文件...", "Checking the sources..."));
         mStatus.setText(total > 0
-                ? String.format(Locale.ROOT, "Installing the game... %d%%", copied * 100 / total)
-                : "Installing the game...");
+                ? String.format(Locale.ROOT, tr("正在安装游戏... %d%%", "Installing the game... %d%%"),
+                copied * 100 / total)
+                : tr("正在安装游戏...", "Installing the game..."));
         if (Installer.running()) {
             mMain.postDelayed(this::showInstallProgress, 300);
             return;
@@ -761,7 +801,7 @@ public class LauncherActivity extends Activity {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         String result = Installer.takeResult();
         if (result != null && result.isEmpty()) {
-            toast("Installation complete. Press Play.");
+            toast(tr("安装完成，点击 Play 开始游戏。", "Installation complete. Press Play."));
             Arrays.fill(mSources, null);
             mInspection = null;
             mExpanded = false;
@@ -770,9 +810,9 @@ public class LauncherActivity extends Activity {
         } else {
             if (result != null) {
                 new AlertDialog.Builder(this)
-                        .setTitle("Installation failed")
+                        .setTitle(tr("安装失败", "Installation failed"))
                         .setMessage(result)
-                        .setPositiveButton("OK", null)
+                        .setPositiveButton(tr("确定", "OK"), null)
                         .show();
             }
             refreshInstall();
@@ -791,10 +831,11 @@ public class LauncherActivity extends Activity {
         mDrivers.clearCheck();
         mDrivers.removeAllViews();
         mDriverModes.clear();
-        addDriver(DriverBridge.TURNIP, "Turnip 26.3.0-R6 (bundled)",
-                "Recommended for Adreno 6xx/7xx");
-        addDriver(DriverBridge.SYSTEM, "System driver",
-                "The device's own Vulkan driver (needs Vulkan 1.2)");
+        addDriver(DriverBridge.TURNIP, tr("Turnip 26.3.0-R6（内置）", "Turnip 26.3.0-R6 (bundled)"),
+                tr("推荐用于 Adreno 6xx/7xx", "Recommended for Adreno 6xx/7xx"));
+        addDriver(DriverBridge.SYSTEM, tr("系统默认驱动", "System driver"),
+                tr("使用设备自带 Vulkan 驱动（需支持 Vulkan 1.2，8xx 机型推荐）",
+                        "The device's own Vulkan driver (needs Vulkan 1.2)"));
         File[] packages = customRoot().listFiles();
         if (packages != null) {
             Arrays.sort(packages);
@@ -802,11 +843,11 @@ public class LauncherActivity extends Activity {
                 if (!dir.isDirectory() || dir.getName().startsWith(".") || !hasLibrary(dir)) continue;
                 JSONObject meta = readMeta(dir);
                 String name = meta != null ? meta.optString("name", dir.getName()) : dir.getName();
-                String details = meta == null ? "Imported driver" : join(
+                String details = meta == null ? tr("已导入驱动", "Imported driver") : join(
                         meta.optString("description"), meta.optString("driverVersion"),
                         meta.optString("author").isEmpty() ? "" : "by " + meta.optString("author"));
                 addDriver(DriverBridge.CUSTOM_PREFIX + dir.getName(), name,
-                        details.isEmpty() ? "Imported driver" : details);
+                        details.isEmpty() ? tr("已导入驱动", "Imported driver") : details);
             }
         }
         int index = mDriverModes.indexOf(current);
@@ -881,7 +922,7 @@ public class LauncherActivity extends Activity {
         deleteRecursively(dir);
         writeDriverMode(DriverBridge.TURNIP);
         refreshDrivers();
-        toast("Driver removed. Using the bundled Turnip.");
+        toast(tr("已移除驱动，切换回内置 Turnip。", "Driver removed. Using the bundled Turnip."));
     }
 
     @SuppressWarnings("deprecation")
@@ -894,7 +935,7 @@ public class LauncherActivity extends Activity {
         try {
             startActivityForResult(intent, REQUEST_DRIVER_ZIP);
         } catch (Exception e) {
-            toast("No file picker is available on this device.");
+            toast(tr("当前设备没有可用的文件选择器。", "No file picker is available on this device."));
         }
     }
 
@@ -902,7 +943,7 @@ public class LauncherActivity extends Activity {
     @SuppressWarnings("deprecation")
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
-        if (requestCode >= REQUEST_SOURCE && requestCode < REQUEST_SOURCE + SOURCE_LABELS.length) {
+        if (requestCode >= REQUEST_SOURCE && requestCode < REQUEST_SOURCE + mSources.length) {
             if (resultCode == RESULT_OK && data != null) {
                 onSourcePicked(requestCode - REQUEST_SOURCE, data.getData());
             }
@@ -913,16 +954,16 @@ public class LauncherActivity extends Activity {
             return;
         }
         Uri uri = data.getData();
-        setBusy(true, "Importing driver...");
+        setBusy(true, tr("正在导入驱动...", "Importing driver..."));
         new Thread(() -> {
             String message;
             String mode = null;
             try {
                 mode = importDriver(uri);
-                message = "Driver imported and selected.";
+                message = tr("驱动已导入并选中。", "Driver imported and selected.");
             } catch (IOException | RuntimeException e) {
                 Log.e(TAG, "driver import failed", e);
-                message = "Import failed: " + e.getMessage();
+                message = tr("导入失败：", "Import failed: ") + e.getMessage();
             }
             final String finalMessage = message;
             final String finalMode = mode;
@@ -1039,31 +1080,74 @@ public class LauncherActivity extends Activity {
     // -------------------------------------------------------- graphics settings
 
     private static final String[] RES_VALUES = {"auto", "540p", "720p", "900p", "1080p"};
-    private static final String[] RES_LABELS = {
-            "In-game / Default", "540p (960x540)", "720p (1280x720)",
-            "900p (1600x900)", "1080p (1920x1080)"};
+    private static String[] resLabels() {
+        return new String[] {
+                tr("默认 / 跟随游戏内设置", "In-game / Default"),
+                "540p (960x540)", "720p (1280x720)", "900p (1600x900)", "1080p (1920x1080)"};
+    }
 
     private static final String[] UPSCALER_VALUES = {
             "auto", "native", "fsr1_quality", "fsr1_balanced", "fsr3_quality", "fsr3_balanced"};
-    private static final String[] UPSCALER_LABELS = {
-            "In-game / Default", "Native (Off)", "FSR 1 · Quality",
-            "FSR 1 · Balanced", "FSR 3.1 · Quality (Experimental)",
-            "FSR 3.1 · Balanced (Experimental)"};
+    private static String[] upscalerLabels() {
+        return new String[] {
+                tr("默认 / 跟随游戏内设置", "In-game / Default"),
+                tr("原生渲染（关闭超分）", "Native (Off)"),
+                tr("FSR 1 · 质量", "FSR 1 · Quality"),
+                tr("FSR 1 · 平衡", "FSR 1 · Balanced"),
+                tr("FSR 3.1 · 质量（试验）", "FSR 3.1 · Quality (Experimental)"),
+                tr("FSR 3.1 · 平衡（试验）", "FSR 3.1 · Balanced (Experimental)")};
+    }
 
     private static final String[] AA_VALUES = {"auto", "off", "fxaa", "smaa"};
-    private static final String[] AA_LABELS = {"In-game / Default", "Off", "FXAA", "SMAA"};
+    private static String[] aaLabels() {
+        return new String[] {tr("默认 / 跟随游戏内设置", "In-game / Default"),
+                tr("关闭", "Off"), "FXAA", "SMAA"};
+    }
 
     private static final String[] FPS_VALUES = {"auto", "30", "40", "60", "0"};
-    private static final String[] FPS_LABELS = {
-            "In-game / Default", "30 FPS (VSync)", "40 FPS (VSync)",
-            "60 FPS (VSync)", "Unlocked"};
+    private static String[] fpsLabels() {
+        return new String[] {
+                tr("默认 / 跟随游戏内设置", "In-game / Default"),
+                tr("30 FPS（垂直同步）", "30 FPS (VSync)"),
+                tr("40 FPS（垂直同步）", "40 FPS (VSync)"),
+                tr("60 FPS（垂直同步）", "60 FPS (VSync)"),
+                tr("不限帧率", "Unlocked")};
+    }
 
     private static final String[] DRAW_VALUES = {"dynamic", "1.0", "0.8"};
-    private static final String[] DRAW_LABELS = {
-            "Dynamic 0.80–1.0 (Recommended)", "Fixed 1.0 (Stock)", "Fixed 0.8 (Lighter)"};
+    private static String[] drawLabels() {
+        return new String[] {
+                tr("动态 0.80–1.0（推荐）", "Dynamic 0.80–1.0 (Recommended)"),
+                tr("固定 1.0（原版视距）", "Fixed 1.0 (Stock)"),
+                tr("固定 0.8（更省负载）", "Fixed 0.8 (Lighter)")};
+    }
 
     private static final String[] DENSITY_VALUES = {"0.4", "0.6", "1.0"};
-    private static final String[] DENSITY_LABELS = {"Low (0.4)", "Medium (0.6)", "High (1.0)"};
+    private static String[] densityLabels() {
+        return new String[] {
+                tr("低 (0.4)", "Low (0.4)"),
+                tr("中 (0.6)", "Medium (0.6)"),
+                tr("高 (1.0)", "High (1.0)")};
+    }
+
+    private static final String[] AUDIO_Q_VALUES = {"auto", "48", "64", "96", "128"};
+    private static String[] audioQLabels() {
+        return new String[] {
+                tr("默认（32 块 · ~170 ms）", "Default (32 blocks · ~170 ms)"),
+                tr("48 块（~256 ms · 低延迟）", "48 blocks (~256 ms · Low latency)"),
+                tr("64 块（~341 ms · 均衡推荐）", "64 blocks (~341 ms · Balanced)"),
+                tr("96 块（~512 ms · 高缓冲）", "96 blocks (~512 ms · Safe)"),
+                tr("128 块（~683 ms · 最大缓冲）", "128 blocks (~683 ms · Max buffer)")};
+    }
+
+    private static final String[] FONT_SCALE_VALUES = {"1.0", "0.85", "1.15", "1.30"};
+    private static String[] fontScaleLabels() {
+        return new String[] {
+                tr("标准 (100%)", "Default (100%)"),
+                tr("较小 (85%)", "Small (85%)"),
+                tr("较大 (115%)", "Large (115%)"),
+                tr("超大 (130%)", "Extra Large (130%)")};
+    }
 
     private final class ArgsConfig {
         final List<String> lines = new ArrayList<>();
@@ -1134,11 +1218,14 @@ public class LauncherActivity extends Activity {
         String upscaler = readUpscalerChoice(cfg);
         String fps = cfg.get("gta4_frame_limit");
         String aa = cfg.get("gta4_native_anti_aliasing");
+        String audioQ = cfg.get("audio_maxqframes");
         mGraphicsSummary.setText(join(
-                res != null ? res : "Default res",
+                res != null ? res : tr("默认分辨率", "Default res"),
                 formatUpscalerShort(upscaler),
-                fps != null ? ("0".equals(fps) ? "Unlocked" : fps + " FPS") : "Default FPS",
-                aa != null ? "AA: " + aa.toUpperCase(Locale.ROOT) : null));
+                fps != null ? ("0".equals(fps) ? tr("不限帧率", "Unlocked") : fps + " FPS")
+                        : tr("默认帧率", "Default FPS"),
+                aa != null ? "AA: " + aa.toUpperCase(Locale.ROOT) : null,
+                audioQ != null ? tr("音频队列 ", "AudioQ ") + audioQ : null));
     }
 
     private static String readUpscalerChoice(ArgsConfig cfg) {
@@ -1177,23 +1264,24 @@ public class LauncherActivity extends Activity {
         card.setPadding(dp(18), dp(14), dp(18), dp(14));
         card.setBackground(rounded(color(R.color.picker_card), dp(10)));
 
-        TextView title = text("Graphics & tuning settings", 18, R.color.picker_text);
+        TextView title = text(tr("画面与运行设置", "Graphics & tuning settings"), 18, R.color.picker_text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
-        card.addView(text("Reads & saves files/args.txt. Applied on next Play.", 12,
+        card.addView(text(tr("读写 files/args.txt，点击保存后在下次启动游戏生效。",
+                "Reads & saves files/args.txt. Applied on next Play."), 12,
                 R.color.picker_muted), matchWrap(dp(2)));
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
 
-        TextView presetHeading = text("Quick presets", 15, R.color.picker_text);
+        TextView presetHeading = text(tr("快捷预设", "Quick presets"), 15, R.color.picker_text);
         presetHeading.setTypeface(Typeface.DEFAULT_BOLD);
         panel.addView(presetHeading, matchWrap(dp(10)));
         LinearLayout presets = new LinearLayout(this);
         presets.setOrientation(LinearLayout.HORIZONTAL);
         Button preset8s = button("8s Gen 4 · 900p", false);
         Button preset720 = button("720p · FSR1", false);
-        Button presetDefault = button("Default", false);
+        Button presetDefault = button(tr("默认", "Default"), false);
         LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
         LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(0, dp(40), 1f);
         p2.leftMargin = dp(8);
@@ -1227,78 +1315,125 @@ public class LauncherActivity extends Activity {
         zhFull.setOnCheckedChangeListener((b, on) -> { if (on) zhMenu.setChecked(false); });
 
         String curRes = cfg.get("resolution");
-        RadioGroup resGroup = optionChoice(panel, "Resolution", RES_VALUES, RES_LABELS,
+        RadioGroup resGroup = optionChoice(panel, tr("分辨率", "Resolution"), RES_VALUES, resLabels(),
                 curRes != null ? curRes : "auto", 3000);
-        RadioGroup upscalerGroup = optionChoice(panel, "Upscaler", UPSCALER_VALUES,
-                UPSCALER_LABELS, readUpscalerChoice(cfg), 3100);
+        RadioGroup upscalerGroup = optionChoice(panel, tr("超分辨率 / 缩放", "Upscaler"),
+                UPSCALER_VALUES, upscalerLabels(), readUpscalerChoice(cfg), 3100);
         String curAa = cfg.get("gta4_native_anti_aliasing");
-        RadioGroup aaGroup = optionChoice(panel, "Anti-Aliasing", AA_VALUES, AA_LABELS,
+        RadioGroup aaGroup = optionChoice(panel, tr("抗锯齿", "Anti-Aliasing"), AA_VALUES, aaLabels(),
                 curAa != null ? curAa : "auto", 3200);
         String curFps = cfg.get("gta4_frame_limit");
-        RadioGroup fpsGroup = optionChoice(panel, "Frame Rate Limit", FPS_VALUES, FPS_LABELS,
-                curFps != null ? curFps : "auto", 3300);
+        RadioGroup fpsGroup = optionChoice(panel, tr("帧率上限", "Frame Rate Limit"),
+                FPS_VALUES, fpsLabels(), curFps != null ? curFps : "auto", 3300);
 
         String curDraw = "true".equals(cfg.get("gta4_dynamic_draw_distance"))
                 ? "dynamic" : ("0.8".equals(cfg.get("gta4_draw_distance_scale")) ? "0.8" : "1.0");
-        RadioGroup drawGroup = optionChoice(panel, "Draw Distance", DRAW_VALUES, DRAW_LABELS,
-                curDraw, 3400);
+        RadioGroup drawGroup = optionChoice(panel, tr("绘制视距", "Draw Distance"),
+                DRAW_VALUES, drawLabels(), curDraw, 3400);
         String curDensity = cfg.get("gta4_traffic_density_scale");
-        RadioGroup densityGroup = optionChoice(panel, "Traffic & Pedestrian Density",
-                DENSITY_VALUES, DENSITY_LABELS, curDensity != null ? curDensity : "0.4", 3500);
+        RadioGroup densityGroup = optionChoice(panel, tr("车辆与行人密度", "Traffic & Pedestrian Density"),
+                DENSITY_VALUES, densityLabels(), curDensity != null ? curDensity : "0.4", 3500);
+        String curAudioQ = cfg.get("audio_maxqframes");
+        RadioGroup audioQGroup = optionChoice(panel, tr("音频缓冲队列深度（音画延迟）",
+                "Audio Queue Depth (Latency)"), AUDIO_Q_VALUES, audioQLabels(),
+                curAudioQ != null ? curAudioQ : "auto", 3600);
+        String curFontScale = cfg.get("gta4_zh_font_scale");
+        RadioGroup fontScaleGroup = optionChoice(panel, tr("中文与字幕字体大小",
+                "Chinese & Subtitle Font Size"), FONT_SCALE_VALUES, fontScaleLabels(),
+                curFontScale != null ? curFontScale : "1.0", 3700);
 
         boolean osdOn = !"false".equals(cfg.get("osd"));
-        android.widget.CheckBox osdCheck = styledCheck("Show FPS / Power OSD",
-                "Top-right performance overlay during gameplay.", osdOn);
+        android.widget.CheckBox osdCheck = styledCheck(
+                tr("显示顶部性能状态栏 (OSD)", "Show Top Performance OSD"),
+                tr("在屏幕中上方单排显示 FPS、CPU、内存、功耗、电量与音频队列（无需 Root）。",
+                        "Top-center single-row overlay: FPS, CPU, RAM, power, battery and audio queue."),
+                osdOn);
         panel.addView(osdCheck, matchWrap(dp(10)));
+
+        android.widget.CheckBox osdFpsCheck = styledCheck(
+                tr("OSD：FPS、帧时间与 Draw Calls", "OSD: FPS & Frame Time"),
+                tr("通过引擎内置计数器实时显示帧率与帧耗时（无需 Root）。",
+                        "Engine frame rate and frame time counters (no Root required)."),
+                !"false".equals(cfg.get("osd_fps")));
+        panel.addView(osdFpsCheck, matchWrap(dp(2)));
+
+        android.widget.CheckBox osdCpuRamCheck = styledCheck(
+                tr("OSD：CPU 与内存占用", "OSD: CPU & RAM"),
+                tr("显示进程 CPU 百分比与常驻内存大小。",
+                        "Process CPU load and resident memory usage."),
+                !"false".equals(cfg.get("osd_cpu")) && !"false".equals(cfg.get("osd_ram")));
+        panel.addView(osdCpuRamCheck, matchWrap(dp(2)));
+
+        android.widget.CheckBox osdPowerBatCheck = styledCheck(
+                tr("OSD：功耗、电池电量与温度", "OSD: Power, Battery % & Temp"),
+                tr("显示当前估算功耗 (mW)、剩余电量百分比与电池温度。",
+                        "Estimated power draw (mW), battery percentage and temperature."),
+                !"false".equals(cfg.get("osd_power")) || !"false".equals(cfg.get("osd_battery")));
+        panel.addView(osdPowerBatCheck, matchWrap(dp(2)));
+
+        android.widget.CheckBox osdAudioCheck = styledCheck(
+                tr("OSD：音频队列与延迟", "OSD: Audio Queue & Latency"),
+                tr("显示游戏音频缓冲块数与当前音频延迟。",
+                        "Audio buffer depth and latency."),
+                !"false".equals(cfg.get("osd_audio")));
+        panel.addView(osdAudioCheck, matchWrap(dp(2)));
+
+        android.widget.CheckBox osdRootGpuCheck = styledCheck(
+                tr("OSD：GPU 占用率（需 Root 接口）", "OSD: GPU Load (Root only)"),
+                tr("尝试读取 /sys/class/kgsl GPU 占用；未 Root 设备将自动静默跳过。",
+                        "Reads /sys/class/kgsl GPU busy via su; skipped automatically if unrooted."),
+                "true".equals(cfg.get("osd_root_gpu")));
+        panel.addView(osdRootGpuCheck, matchWrap(dp(2)));
 
         boolean thermalOn = "true".equals(cfg.get("android_thermal_guard"))
                 || "true".equals(cfg.get("android_perf_hint"));
-        android.widget.CheckBox thermalCheck = styledCheck("Perf Hint & Thermal Guard",
-                "Enables ADPF performance hints and automatic thermal throttling protection.",
+        android.widget.CheckBox thermalCheck = styledCheck(
+                tr("性能提示与温控保护 (ADPF)", "Perf Hint & Thermal Guard"),
+                tr("启用 Android ADPF 性能提示与过热自动降视距保护。",
+                        "Enables ADPF performance hints and automatic thermal throttling protection."),
                 thermalOn);
-        panel.addView(thermalCheck, matchWrap(dp(4)));
+        panel.addView(thermalCheck, matchWrap(dp(6)));
 
         boolean verboseLog = "info".equals(cfg.get("log_level"));
-        android.widget.CheckBox verboseCheck = styledCheck("Verbose info logging",
-                "Detailed diagnostic logs in logcat (uncheck for lower overhead during play).",
+        android.widget.CheckBox verboseCheck = styledCheck(
+                tr("详细诊断日志 (info)", "Verbose info logging"),
+                tr("向 logcat 输出详细诊断信息（日常游玩建议关闭以减少开销）。",
+                        "Detailed diagnostic logs in logcat (uncheck for lower overhead during play)."),
                 verboseLog);
         panel.addView(verboseCheck, matchWrap(dp(4)));
 
-        // Only the 8s preset tunes audio. Switching presets before Save must
-        // discard that change and keep any manually configured queue depth.
-        String originalAudioQueue = cfg.get("audio_maxqframes");
         preset8s.setOnClickListener(v -> {
-            cfg.setOrRemove("audio_maxqframes", "128");
             selectOption(resGroup, RES_VALUES, "900p", 3000);
             selectOption(upscalerGroup, UPSCALER_VALUES, "native", 3100);
             selectOption(aaGroup, AA_VALUES, "off", 3200);
             selectOption(fpsGroup, FPS_VALUES, "30", 3300);
             selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
             selectOption(densityGroup, DENSITY_VALUES, "0.6", 3500);
+            selectOption(audioQGroup, AUDIO_Q_VALUES, "64", 3600);
             osdCheck.setChecked(true);
             thermalCheck.setChecked(true);
             verboseCheck.setChecked(false);
         });
         preset720.setOnClickListener(v -> {
-            cfg.setOrRemove("audio_maxqframes", originalAudioQueue);
             selectOption(resGroup, RES_VALUES, "720p", 3000);
             selectOption(upscalerGroup, UPSCALER_VALUES, "fsr1_quality", 3100);
             selectOption(aaGroup, AA_VALUES, "off", 3200);
             selectOption(fpsGroup, FPS_VALUES, "30", 3300);
             selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
             selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            selectOption(audioQGroup, AUDIO_Q_VALUES, "64", 3600);
             osdCheck.setChecked(true);
             thermalCheck.setChecked(true);
             verboseCheck.setChecked(false);
         });
         presetDefault.setOnClickListener(v -> {
-            cfg.setOrRemove("audio_maxqframes", originalAudioQueue);
             selectOption(resGroup, RES_VALUES, "auto", 3000);
             selectOption(upscalerGroup, UPSCALER_VALUES, "auto", 3100);
             selectOption(aaGroup, AA_VALUES, "auto", 3200);
             selectOption(fpsGroup, FPS_VALUES, "auto", 3300);
             selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
             selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            selectOption(audioQGroup, AUDIO_Q_VALUES, "auto", 3600);
             osdCheck.setChecked(true);
             thermalCheck.setChecked(false);
             verboseCheck.setChecked(false);
@@ -1312,8 +1447,8 @@ public class LauncherActivity extends Activity {
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.END);
-        Button cancel = button("Cancel", false);
-        Button save = button("Save", true);
+        Button cancel = button(tr("取消", "Cancel"), false);
+        Button save = button(tr("保存", "Save"), true);
         LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(dp(120), dp(44));
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(120), dp(44));
         saveParams.leftMargin = dp(10);
@@ -1382,7 +1517,19 @@ public class LauncherActivity extends Activity {
             cfg.setOrRemove("gta4_ped_density_scale", densVal);
             cfg.setOrRemove("gta4_scenario_ped_density_scale", densVal);
 
+            String audioQVal = checkedChoice(audioQGroup, AUDIO_Q_VALUES, 3600);
+            cfg.setOrRemove("audio_maxqframes", "auto".equals(audioQVal) ? null : audioQVal);
+            String fontScaleVal = checkedChoice(fontScaleGroup, FONT_SCALE_VALUES, 3700);
+            cfg.setOrRemove("gta4_zh_font_scale", "1.0".equals(fontScaleVal) ? null : fontScaleVal);
+
             cfg.setOrRemove("osd", osdCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_fps", osdFpsCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_cpu", osdCpuRamCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_ram", osdCpuRamCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_power", osdPowerBatCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_battery", osdPowerBatCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_audio", osdAudioCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("osd_root_gpu", osdRootGpuCheck.isChecked() ? "true" : null);
             cfg.setOrRemove("zh_menu_preview", zhMenu.isChecked() ? "true" : null);
             cfg.setOrRemove("zh_full", zhFull.isChecked() ? "true" : null);
             boolean thermal = thermalCheck.isChecked();
@@ -1401,9 +1548,9 @@ public class LauncherActivity extends Activity {
 
             if (cfg.save()) {
                 refreshGraphicsSummary();
-                toast("Graphics settings saved to args.txt.");
+                toast(tr("设置已保存至 args.txt。", "Graphics settings saved to args.txt."));
             } else {
-                toast("Failed to save args.txt.");
+                toast(tr("保存 args.txt 失败。", "Failed to save args.txt."));
             }
             dialog.dismiss();
         });
@@ -1486,52 +1633,67 @@ public class LauncherActivity extends Activity {
         card.setPadding(dp(18), dp(14), dp(18), dp(14));
         card.setBackground(rounded(color(R.color.picker_card), dp(10)));
 
-        TextView title = text("Performance test settings", 18, R.color.picker_text);
+        TextView title = text(tr("性能测试实验选项", "Performance test settings"), 18, R.color.picker_text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
-        card.addView(text("WARNING!!! For lower-end devices and endorsed ONLY for testing. SHIT "
-                + "WILL BREAK, and by shit I mean almost all visuals. If you have stable 30fps "
-                + "please don't touch it, or your game will look like a potato, and a very ugly one "
-                + "a that with tons of other visual bugs and crashes. Issues made with any of these "
-                + "settings probably will be skipped on Github. You have been warned, have fun then:",
+        card.addView(text(tr(
+                "警告：以下选项仅供低端设备排查性能使用，会显著破坏画面表现甚至引发异常；若已能稳 30 帧请勿启用。",
+                "WARNING!!! For lower-end devices and endorsed ONLY for testing. SHIT "
+                        + "WILL BREAK, and by shit I mean almost all visuals. If you have stable 30fps "
+                        + "please don't touch it, or your game will look like a potato, and a very ugly one "
+                        + "a that with tons of other visual bugs and crashes. Issues made with any of these "
+                        + "settings probably will be skipped on Github. You have been warned, have fun then:"),
                 12, R.color.picker_error), matchWrap(dp(4)));
 
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
 
-        android.widget.CheckBox drawDistance = styledCheck("Draw distance 0.5",
-                "Fixed half draw distance; the dynamic draw distance is turned off.",
+        android.widget.CheckBox drawDistance = styledCheck(
+                tr("视距减半 (0.5)", "Draw distance 0.5"),
+                tr("固定为 0.5 倍视距并关闭动态视距。",
+                        "Fixed half draw distance; the dynamic draw distance is turned off."),
                 perf.getBoolean(PERF_HALF_DRAW_DISTANCE, false));
         panel.addView(drawDistance, matchWrap(dp(10)));
-        android.widget.CheckBox shadows = styledCheck("Sun shadows off",
-                "Nothing casts a sun shadow; the shadow map is not drawn.",
+        android.widget.CheckBox shadows = styledCheck(
+                tr("关闭太阳阴影", "Sun shadows off"),
+                tr("不绘制太阳阴影贴图。", "Nothing casts a sun shadow; the shadow map is not drawn."),
                 perf.getBoolean(PERF_SHADOWS_OFF, false));
         panel.addView(shadows, matchWrap(dp(4)));
-        android.widget.CheckBox turbo = styledCheck("GPU turbo",
-                "Keeps the Adreno GPU at its highest clock. More heat and battery use.",
+        android.widget.CheckBox turbo = styledCheck(
+                tr("GPU 满频模式", "GPU turbo"),
+                tr("保持 Adreno GPU 最高频率，会明显增加发热与耗电。",
+                        "Keeps the Adreno GPU at its highest clock. More heat and battery use."),
                 perf.getBoolean(PERF_GPU_TURBO, false));
         panel.addView(turbo, matchWrap(dp(4)));
-        android.widget.CheckBox sustained = styledCheck("Sustained performance mode",
-                "Asks Android for steady clocks the device can hold without throttling "
-                        + "(where supported). Cooler, but the peak speed may be lower.",
+        android.widget.CheckBox sustained = styledCheck(
+                tr("持续性能模式", "Sustained performance mode"),
+                tr("请求系统维持可长期稳频的时钟（若设备支持），更凉爽但峰值略低。",
+                        "Asks Android for steady clocks the device can hold without throttling "
+                                + "(where supported). Cooler, but the peak speed may be lower."),
                 perf.getBoolean(PERF_SUSTAINED, false));
         panel.addView(sustained, matchWrap(dp(4)));
-        android.widget.CheckBox thermalGuard = styledCheck("Thermal guard",
-                "Lowers the draw distance before the device starts throttling and restores it "
-                        + "after it has cooled down.",
+        android.widget.CheckBox thermalGuard = styledCheck(
+                tr("温控降视距保护", "Thermal guard"),
+                tr("在设备接近降频前提前降低视距，降温后恢复。",
+                        "Lowers the draw distance before the device starts throttling and restores it "
+                                + "after it has cooled down."),
                 perf.getBoolean(PERF_THERMAL_GUARD, false));
         panel.addView(thermalGuard, matchWrap(dp(4)));
-        android.widget.CheckBox safeMode = styledCheck("Safe mode (for bug reports)",
-                "Turns off the port's speed shortcuts and gameplay tweaks. Slower. If a bug is "
-                        + "gone in safe mode, mention it in your issue.",
+        android.widget.CheckBox safeMode = styledCheck(
+                tr("安全模式（提交 Bug 用）", "Safe mode (for bug reports)"),
+                tr("关闭移植版的加速捷径与游戏性绕过，速度会更慢。",
+                        "Turns off the port's speed shortcuts and gameplay tweaks. Slower. If a bug is "
+                                + "gone in safe mode, mention it in your issue."),
                 perf.getBoolean(PERF_SAFE_MODE, false));
         panel.addView(safeMode, matchWrap(dp(4)));
 
-        RadioGroup water = intervalChoice(panel, "Water reflections",
+        RadioGroup water = intervalChoice(panel, tr("水面反射刷新频率", "Water reflections"),
                 perf.getInt(PERF_WATER_REFLECTIONS, 1), 1000);
-        RadioGroup other = intervalChoice(panel, "Other reflections (cars, windows)",
+        RadioGroup other = intervalChoice(panel, tr("车身与玻璃反射刷新频率",
+                "Other reflections (cars, windows)"),
                 perf.getInt(PERF_OTHER_REFLECTIONS, 1), 2000);
-        panel.addView(text("Off: the surface shows a plain colour instead of a reflection.",
+        panel.addView(text(tr("关闭时表面仅显示纯色，不绘制反射。",
+                "Off: the surface shows a plain colour instead of a reflection."),
                 12, R.color.picker_muted), matchWrap(dp(4)));
 
         ScrollView scroll = new ScrollView(this);
@@ -1542,8 +1704,8 @@ public class LauncherActivity extends Activity {
         LinearLayout buttons = new LinearLayout(this);
         buttons.setOrientation(LinearLayout.HORIZONTAL);
         buttons.setGravity(Gravity.END);
-        Button cancel = button("Cancel", false);
-        Button save = button("Save", true);
+        Button cancel = button(tr("取消", "Cancel"), false);
+        Button save = button(tr("保存", "Save"), true);
         LinearLayout.LayoutParams cancelParams = new LinearLayout.LayoutParams(dp(120), dp(44));
         LinearLayout.LayoutParams saveParams = new LinearLayout.LayoutParams(dp(120), dp(44));
         saveParams.leftMargin = dp(10);
@@ -1604,7 +1766,11 @@ public class LauncherActivity extends Activity {
         heading.setTypeface(Typeface.DEFAULT_BOLD);
         panel.addView(heading, matchWrap(dp(14)));
         RadioGroup group = new RadioGroup(this);
-        String[] labels = {"Every frame", "Every 2nd frame", "Every 3rd frame", "Off"};
+        String[] labels = {
+                tr("每帧更新", "Every frame"),
+                tr("每 2 帧更新", "Every 2nd frame"),
+                tr("每 3 帧更新", "Every 3rd frame"),
+                tr("关闭", "Off")};
         int[] intervals = {1, 2, 3, 0};
         for (int i = 0; i < labels.length; ++i) {
             RadioButton choice = new RadioButton(this);
@@ -1632,14 +1798,14 @@ public class LauncherActivity extends Activity {
     private void play(boolean debugLog) {
         if (mBusy) return;
         if (Installer.running()) {
-            toast("The game is being installed.");
+            toast(tr("游戏正在安装中。", "The game is being installed."));
             return;
         }
         if (mInstallerReady && !mInstalled) {
-            toast("Install the game first (Game panel on the right).");
+            toast(tr("请先在右侧面板安装游戏。", "Install the game first (Game panel on the right)."));
             return;
         }
-        setBusy(true, "Starting...");
+        setBusy(true, tr("正在启动...", "Starting..."));
         new Thread(() -> {
             // A game process from an earlier session keeps the driver it
             // started with; end it so this launch uses the current choice.
@@ -1723,7 +1889,7 @@ public class LauncherActivity extends Activity {
                 }
                 case KeyEvent.KEYCODE_BUTTON_B:
                     if (Installer.running()) {
-                        toast("The game is being installed.");
+                        toast(tr("游戏正在安装中。", "The game is being installed."));
                     } else {
                         finish();
                     }
