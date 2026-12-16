@@ -83,6 +83,9 @@ public class LibertyActivity extends SDLActivity {
     /** Full Chinese pack (opt-in, off by default); USA RPF/XEX stay intact. */
     static final String EXTRA_ZH_FULL = "zh_full";
     static final String EXTRA_TRAINER = "single_player_trainer";
+    static final String EXTRA_QUICK_RESUME = "quick_resume";
+    private static native void nativeQuickResumeBackground(boolean background);
+    private boolean mQuickResume;
     static native int nativeTrainerSubmit(int action, int arg0, int arg1);
     static native int nativeTrainerStatus();
     static native int[] nativeTrainerState();
@@ -111,6 +114,7 @@ public class LibertyActivity extends SDLActivity {
     protected void onCreate(Bundle savedInstanceState) {
         prepareEnvironment();
         super.onCreate(savedInstanceState);
+        mQuickResume = getIntent() != null && getIntent().getBooleanExtra(EXTRA_QUICK_RESUME, false);
         // A controller-driven game sends no touch events for minutes at a time.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // Steady clocks the device can hold, instead of peaks followed by
@@ -131,6 +135,29 @@ public class LibertyActivity extends SDLActivity {
         }
     }
 
+    private void updateQuickResume(boolean background) {
+        if (!mQuickResume) return;
+        try {
+            nativeQuickResumeBackground(background);
+        } catch (UnsatisfiedLinkError unavailable) {
+            mQuickResume = false;
+            android.util.Log.w("QuickResume", "Native library unavailable", unavailable);
+        }
+    }
+
+    @Override
+    protected void onStart() {
+        super.onStart();
+        updateQuickResume(false);
+    }
+
+    @Override
+    protected void onStop() {
+        // Notification shade and transient focus changes should not suspend play.
+        updateQuickResume(!isFinishing() && !isChangingConfigurations());
+        super.onStop();
+    }
+
     @Override
     protected void onPause() {
         if (mTrainer != null) mTrainer.close();
@@ -139,6 +166,7 @@ public class LibertyActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        updateQuickResume(false);
         if (mTrainer != null) mTrainer.destroy();
         super.onDestroy();
     }

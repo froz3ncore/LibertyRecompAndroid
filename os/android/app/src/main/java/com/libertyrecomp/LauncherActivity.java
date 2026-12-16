@@ -1959,6 +1959,13 @@ public class LauncherActivity extends Activity {
                 getPreferences(MODE_PRIVATE).getBoolean(LibertyActivity.EXTRA_TRAINER, false));
         panel.addView(trainer, matchWrap(dp(8)));
 
+        android.widget.CheckBox quickResume = styledCheck(
+                tr("快速恢复（单机试验）", "Quick Resume (single-player experiment)"),
+                tr("下次启动生效。切到后台时尝试暂停，回到游戏时继续。系统回收进程后需读档，请正常保存进度。",
+                        "Applies on next launch. Tries to pause in the background and resume on return. Save regularly in case Android ends the process."),
+                getPreferences(MODE_PRIVATE).getBoolean(LibertyActivity.EXTRA_QUICK_RESUME, false));
+        panel.addView(quickResume, matchWrap(dp(8)));
+
         String curRes = cfg.get("resolution");
         RadioGroup resGroup = optionChoice(panel, tr("分辨率", "Resolution"), RES_VALUES, resLabels(),
                 curRes != null ? curRes : "auto", 3000);
@@ -2193,7 +2200,8 @@ public class LauncherActivity extends Activity {
 
             if (cfg.save()) {
                 getPreferences(MODE_PRIVATE).edit()
-                        .putBoolean(LibertyActivity.EXTRA_TRAINER, trainer.isChecked()).apply();
+                        .putBoolean(LibertyActivity.EXTRA_TRAINER, trainer.isChecked())
+                        .putBoolean(LibertyActivity.EXTRA_QUICK_RESUME, quickResume.isChecked()).apply();
                 refreshGraphicsSummary();
                 toast(tr("设置已保存至 args.txt。", "Graphics settings saved to args.txt."));
             } else {
@@ -2482,6 +2490,14 @@ public class LauncherActivity extends Activity {
                     getIntent().removeExtra(LibertyActivity.EXTRA_TRAINER);
                 }
                 intent.putExtra(LibertyActivity.EXTRA_TRAINER, showTrainer);
+                boolean quickResume = getPreferences(MODE_PRIVATE)
+                        .getBoolean(LibertyActivity.EXTRA_QUICK_RESUME, false);
+                if (getIntent().getBooleanExtra("play", false)
+                        && getIntent().hasExtra(LibertyActivity.EXTRA_QUICK_RESUME)) {
+                    quickResume = getIntent().getBooleanExtra(LibertyActivity.EXTRA_QUICK_RESUME, false);
+                    getIntent().removeExtra(LibertyActivity.EXTRA_QUICK_RESUME);
+                }
+                intent.putExtra(LibertyActivity.EXTRA_QUICK_RESUME, quickResume);
                 android.content.SharedPreferences perf = perfTestPreferences();
                 intent.putExtra(LibertyActivity.EXTRA_SHADOWS_OFF, perf.getBoolean(PERF_SHADOWS_OFF, false));
                 intent.putExtra(LibertyActivity.EXTRA_HALF_DRAW_DISTANCE,

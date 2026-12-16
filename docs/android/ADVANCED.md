@@ -137,6 +137,32 @@ switched off without a rebuild. [`os/android/android_args/rewrite_off.txt`](../.
 turns off all of the renderer CPU optimizations from 0.5. If a new version misbehaves where an old
 one did not, append those lines to `args.txt`.
 
+## Quick Resume (single-player experiment)
+
+Enable **Quick Resume** in the launcher's Graphics settings, save the settings
+and start the game. The option defaults to off. During single-player gameplay,
+press Home and return through Android's recent apps. If the game process is
+still alive, the frame producer can continue from the point where it stopped.
+Save normally before leaving. Android can reclaim the process, and Quick Resume
+creates no save or disk snapshot. Pressing Play again starts a new session.
+
+The game checks for local player control, network activity, loading screens,
+menus and save operations. When it cannot verify the session or reach the
+frame boundary within two seconds, normal background behavior continues.
+Opening the notification shade alone may leave the activity visible.
+
+To test for one launch without changing the stored preference, run the following
+from a stopped game.
+
+```sh
+adb shell am start -W -n com.libertyrecomp/.LauncherActivity --ez play true --ez quick_resume true
+adb logcat -s QuickResume:I
+```
+
+Look for `armed=1`, matching `park` and `wake` frame numbers, and the two
+game timer deltas after returning. A frame number alone cannot show whether
+simulation time advanced. Verify sound, controls and rendering after returning.
+
 ## Live tuning: `live_cvars.txt`
 
 While the game runs, it checks `files/live_cvars.txt` once a second. Whenever the file changes,

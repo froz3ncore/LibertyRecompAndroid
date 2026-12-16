@@ -108,7 +108,8 @@ for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerSubmit \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerStatus \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerState \
-    Java_com_libertyrecomp_LibertyActivity_nativeTrainerSetMenuOpen; do
+    Java_com_libertyrecomp_LibertyActivity_nativeTrainerSetMenuOpen \
+    Java_com_libertyrecomp_LibertyActivity_nativeQuickResumeBackground; do
   "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E " $symbol$" >/dev/null || {
     echo "!! $symbol is not exported from libmain.so"; exit 1; }
 done

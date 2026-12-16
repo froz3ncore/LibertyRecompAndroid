@@ -36,6 +36,7 @@
 #include <vector>
 
 #include <android/log.h>
+#include "quick_resume.h"
 
 #include <rex/cvar.h>
 
@@ -176,6 +177,16 @@ void PowerLoop() {
     next_tick += kPeriod;
     if (next_tick < now) next_tick = now + kPeriod;  // fell behind (suspended): resynchronize
 
+    if (gta4::quick_resume::gate.stage() == gta4::quick_resume::Gate::Stage::kParked) {
+      // No game frames to report. Rebuild the thread ranking after wake.
+      if (session) api.close_session(session);
+      session = nullptr;
+      threads.clear();
+      rank_times.clear();
+      next_rank = now;
+      next_tick = now + std::chrono::milliseconds(250);
+      continue;
+    }
     const bool enabled = manager && REXCVAR_GET(android_perf_hint);
     if (!enabled && session) {
       api.close_session(session);

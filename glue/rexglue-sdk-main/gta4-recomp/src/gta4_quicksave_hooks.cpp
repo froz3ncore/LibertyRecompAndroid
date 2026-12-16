@@ -3,6 +3,10 @@
 #include "input/context_touch_activity.h"
 #include "gta4_quicksave_policy.h"
 #include "gta4_phone_quicksave_profiles.h"
+#ifdef __ANDROID__
+#include <android/log.h>
+#include "android/quick_resume.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -168,6 +172,9 @@ std::array natives = {
     NativeEntry{"CREATE_CAR"},
     NativeEntry{"SET_TIME_OF_DAY"},
     NativeEntry{"GET_TIME_OF_DAY"},
+#ifdef __ANDROID__
+    NativeEntry{"GET_GAME_TIMER"},
+#endif
     NativeEntry{"FORCE_TIME_OF_DAY"},
     NativeEntry{"RELEASE_TIME_OF_DAY"},
     NativeEntry{"FORCE_WEATHER_NOW"},
@@ -583,6 +590,9 @@ bool EnsureThunks() {
   return request_thunk && observe_thunk;
 }
 void ResetWorld() {
+#ifdef __ANDROID__
+  gta4::quick_resume::gate.Release();
+#endif
   gta4::input::ResetTouchActivityPrograms();
   {
     std::lock_guard lock(state_mutex);
@@ -594,6 +604,60 @@ void ResetWorld() {
   }
   ResetTrainer();
 }
+#ifdef __ANDROID__
+// Check the title's own timer across a stop. Frame counters alone cannot show
+// a large simulation step on the first update after returning to the game.
+std::optional<uint32_t> GameTimerMs(PPCContext& parent, uint8_t* base) {
+  const auto timer = InvokeEx(parent, base, "GET_GAME_TIMER", {UINT32_MAX}, 1);
+  if (!timer) return std::nullopt;
+  return timer->outs[0] == UINT32_MAX ? timer->ret : timer->outs[0];
+}
+
+// Use the existing script-native dispatch point for read-only queries. If a
+// check fails, leave this background interval to the normal SDL lifecycle.
+void CheckQuickResume(PPCContext& parent, uint8_t* base) {
+  auto& gate = gta4::quick_resume::gate;
+  struct Sample {
+    uint64_t epoch = 0;
+    uint32_t timer = 0;
+    uint64_t recheck = 0;
+  };
+  static thread_local Sample sample;
+  if (sample.epoch && gate.stage() == gta4::quick_resume::Gate::Stage::kRunning) {
+    if (sample.epoch != world_epoch.load()) {
+      sample = {};
+    } else if (Now() >= sample.recheck) {
+      const auto timer = GameTimerMs(parent, base);
+      if (timer)
+        __android_log_print(ANDROID_LOG_INFO, "QuickResume", "timer %s=%u delta_ms=%u",
+                            sample.recheck ? "settled" : "first", *timer, *timer - sample.timer);
+      if (sample.recheck) sample = {};
+      else sample.recheck = Now() + 500;
+    }
+  }
+  const auto request = gate.BeginCheck();
+  if (!request) return;
+  sample = {};
+  Session session{};
+  uint32_t ped = 0;
+  const int ready = CheckGameplayReady(parent, base, world_epoch.load(), session, ped);
+  bool safe = false;
+  if (ready == gta4::trainer::kResultSuccess) {
+    const auto storage = Invoke(parent, base, "IS_MEMORY_CARD_IN_USE");
+    const auto autosave = Invoke(parent, base, "IS_AUTO_SAVE_IN_PROGRESS");
+    const auto control = Invoke(parent, base, "IS_PLAYER_CONTROL_ON", {session.player});
+    std::lock_guard lock(state_mutex);
+    safe = storage && !*storage && autosave && !*autosave && control && *control &&
+           session.epoch == world_epoch.load() && transaction.phase() == Phase::kIdle;
+  }
+  const auto timer = safe ? GameTimerMs(parent, base) : std::nullopt;
+  const bool armed = gate.CompleteCheck(request, safe);
+  if (armed && timer) sample = {session.epoch, *timer, 0};
+  __android_log_print(ANDROID_LOG_INFO, "QuickResume", "armed=%d ready=%d episode=%u timer=%u",
+                      int(armed), ready, session.episode, timer.value_or(UINT32_MAX));
+}
+#endif
+
 void Poll(PPCContext& parent, uint8_t* base) {
   if (inside_poll)
     return;
@@ -602,6 +666,9 @@ void Poll(PPCContext& parent, uint8_t* base) {
     ~Scope() { inside_poll = false; }
   } scope;
   PollTrainer(parent, base);
+#ifdef __ANDROID__
+  CheckQuickResume(parent, base);
+#endif
   const uint64_t now = Now();
   Phase phase;
   {

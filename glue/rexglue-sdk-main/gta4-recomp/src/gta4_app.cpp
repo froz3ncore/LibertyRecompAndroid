@@ -47,6 +47,7 @@
 
 #if REX_PLATFORM_ANDROID
 #include <android/log.h>
+#include "android/quick_resume.h"
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -1366,6 +1367,9 @@ bool GTA4App::RequiresSynchronizedInitialThreadResume() const {
 }
 
 bool GTA4App::OnWindowCloseRequested() {
+#if REX_PLATFORM_ANDROID
+  gta4::quick_resume::gate.Release();
+#endif
   gta4::streaming::FinishTrace();
   (void)gta4::input::FlushContextTouchSettings();
   return true;
@@ -1373,6 +1377,7 @@ bool GTA4App::OnWindowCloseRequested() {
 
 void GTA4App::OnShutdown() {
 #if REX_PLATFORM_ANDROID
+  gta4::quick_resume::gate.Release();
   if (REXCVAR_GET(android_gpu_turbo)) ApplyGpuTurbo(false);
 #endif
   gta4::streaming::FinishTrace();

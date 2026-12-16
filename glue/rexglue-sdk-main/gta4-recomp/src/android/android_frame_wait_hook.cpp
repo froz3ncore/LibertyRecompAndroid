@@ -11,10 +11,25 @@
 // fewer pending frames lets the title run that many frames further ahead; the
 // renderer's own queue still bounds the total.
 #include <time.h>
+#include <android/log.h>
+#include <jni.h>
 
 #include <rex/cvar.h>
 
 #include "gta4_init.h"
+#include "quick_resume.h"
+
+extern "C" JNIEXPORT __attribute__((used)) void JNICALL
+Java_com_libertyrecomp_LibertyActivity_nativeQuickResumeBackground(JNIEnv*, jclass,
+                                                                  jboolean background) {
+  auto& gate = gta4::quick_resume::gate;
+  if (background) {
+    gate.Background();
+  } else {
+    gate.Release();
+  }
+  __android_log_print(ANDROID_LOG_INFO, "QuickResume", "background=%d", int(background));
+}
 
 // No frame rate change, but the spin held the main game thread at ~97% of a
 // big core while it waited (17% with the sleep): the whole process used 2.16
@@ -30,6 +45,20 @@ REXCVAR_DEFINE_UINT32(gta4_extra_frames_in_flight, 0, "GTA IV/Performance",
     .range(0, 2);
 
 extern "C" void sub_82A46D70(PPCContext& ctx, uint8_t* base) {
+  // sub_828BF420's initial query, not the retry loop at 0x828BF480.
+  if (ctx.lr == 0x828BF468 && gta4::quick_resume::gate.stage() ==
+                                 gta4::quick_resume::Gate::Stage::kReady) {
+    using Clock = gta4::quick_resume::Gate::Clock;
+    const auto start = Clock::now();
+    if (gta4::quick_resume::gate.Park([&] {
+          __android_log_print(ANDROID_LOG_INFO, "QuickResume", "park frame=%u",
+                              REX_LOAD_U32(ctx.r3.u32 + 16544));
+        })) {
+      const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start);
+      __android_log_print(ANDROID_LOG_INFO, "QuickResume", "wake frame=%u elapsed_ms=%lld",
+                          REX_LOAD_U32(ctx.r3.u32 + 16544), static_cast<long long>(elapsed.count()));
+    }
+  }
   const uint32_t out = ctx.r4.u32;
   __imp__sub_82A46D70(ctx, base);
   uint32_t pending = REX_LOAD_U32(out + 8);
