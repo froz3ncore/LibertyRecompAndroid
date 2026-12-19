@@ -54,7 +54,8 @@ enum class TouchAction : uint16_t {
   kScript, kZoomIn, kZoomOut, kEditDone, kEditReset, kEditSmaller, kEditLarger,
   kEditOpacity, kEditHandedness, kEditFloating, kEditCameraSpeed, kEditAimSpeed,
   kWeaponSelect, kActivityRightStick, kEditVehicleSpeed, kEditFlightSpeed, kEditInvertY,
-  kActivityPrimary, kActivitySecondary, kCount,
+  kActivityPrimary, kActivitySecondary, kSteerLeft, kSteerRight,
+  kEditProfile, kEditUndo, kEditRedo, kCount,
 };
 
 enum class ContextTouchControlKind : uint8_t {
@@ -133,6 +134,7 @@ struct ContextTouchControl {
   uint8_t weapon_slot = 255;
   TouchActivityGesture activity_gesture = TouchActivityGesture::kNone;
   bool native_hud = false;
+  float opacity_scale = 1.0f;
 };
 
 struct ContextTouchHudBounds {
@@ -144,6 +146,7 @@ struct ContextTouchHudBounds {
 
 struct ContextTouchLayoutOptions {
   bool contextual = false;
+  bool steering_buttons = false;
   bool phone_visible = false;
   bool armed = false;
   bool aiming = false;
@@ -175,6 +178,7 @@ struct ContextTouchLayout {
   ContextTouchViewport viewport{};
   std::array<ContextTouchControl, kMaximumControls> controls{};
   size_t control_count = 0;
+  bool phone_visible = false;
   float opacity = 0.65f;
   TouchActivitySnapshot activity{};
 };
@@ -209,6 +213,7 @@ std::optional<ContextTouchHudBounds> MapContextTouchHudBounds(
     const ContextTouchHudBounds& normalized_bounds,
     const ContextTouchViewport& viewport) noexcept;
 
+ContextTouchHudBounds ContextPhoneBounds(const ContextTouchViewport& viewport) noexcept;
 // Call again after applying saved placements. Unrelated controls retain their
 // geometry. Returns false if a conflicting circle cannot fit and is hidden.
 bool ApplyContextTouchHudReservation(
@@ -223,6 +228,8 @@ bool ContextTouchLayoutEquivalent(const ContextTouchLayout& left,
                                   const ContextTouchLayout& right) noexcept;
 
 int32_t ContextTouchAxis(float displacement, float radius) noexcept;
+int32_t ContextSteeringAxis(int32_t axis, int sensitivity_pct) noexcept;
+int32_t ContextSteeringButtons(double left_seconds, double right_seconds, int sensitivity_pct) noexcept;
 
 ContextTouchOverlayTransform BuildContextTouchOverlayTransform(const ContextTouchViewport& viewport,
                                                                float logical_width,

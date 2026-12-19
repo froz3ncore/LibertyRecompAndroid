@@ -43,7 +43,8 @@ const char* ActionIconId(TouchAction action) {
       "zoom_out", "edit_done", "edit_reset", "edit_smaller", "edit_larger", "edit_opacity",
       "edit_handedness", "edit_floating", "edit_camera_speed", "edit_aim_speed", "weapon_select", "activity_right_stick",
       "edit_vehicle_speed", "edit_flight_speed", "edit_invert_y",
-      "activity_primary", "activity_secondary",
+      "activity_primary", "activity_secondary", "steer_left", "steer_right",
+      "edit_profile", "edit_undo", "edit_redo",
   };
   static_assert(names.size() == static_cast<size_t>(TouchAction::kCount));
   const auto index = static_cast<size_t>(action);
@@ -330,6 +331,8 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
   using V = rex::ui::VirtualKey;
   using namespace rex::input;
   ContextTouchLayout layout{.mode = mode, .viewport = viewport};
+  const bool phone = options.phone_visible || mode == ContextTouchMode::kPhone;
+  layout.phone_visible = phone;
   layout.opacity = std::isfinite(options.opacity) ? std::clamp(options.opacity, 0.2f, 1.0f) : 0.65f;
   if (mode == ContextTouchMode::kDisabled || !viewport.valid || !viewport.focused ||
       !std::isfinite(viewport.safe_width) || !std::isfinite(viewport.safe_height) ||
@@ -352,6 +355,9 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
     return script.kind == TouchScriptQueryKind::kAnalogueSticks;
   });
   const bool activity_sticks = analogue != scripts.end();
+  // Bikes and aircraft need the vertical axis. Keep both axes for script prompts too.
+  const bool arrows = options.steering_buttons && mode == ContextTouchMode::kVehicleAutomobile &&
+                      !activity_sticks && !options.activity.valid;
   ContextTouchControl overflow_control;
   const auto overlaps_weapon_hud = [&](float x, float y, float r) {
     if (!options.weapon_hud_bounds || !ValidHudBounds(*options.weapon_hud_bounds)) return false;
@@ -388,7 +394,10 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
   };
   const auto primary = [&](A action, const char* label, uint16_t buttons, uint8_t trigger,
                            size_t slot, V key = V::kNone) {
-    add(action, label, buttons, trigger, right - padding - radius - float(slot % 2) * step,
+    // Keep the two pedal columns together beside the phone instead of
+    // letting the HUD collision pass scatter individual buttons.
+    const float limit = phone && !options.left_handed ? ContextPhoneBounds(viewport).left : right;
+    add(action, label, buttons, trigger, limit - padding - radius - float(slot % 2) * step,
         bottom - padding - radius - float(slot / 2) * step -
             (activity_sticks ? edge * kStickRadiusRatio * 2.0f + gap : 0.0f),
         radius, true,
@@ -402,16 +411,26 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
 
   {
     const float stick_radius = edge * kStickRadiusRatio;
-    auto& move = add(A::kMove, vehicle ? "STEER" : "MOVE", 0, 0,
-                     viewport.safe_x + padding + stick_radius, bottom - padding - stick_radius,
-                     stick_radius, true, K::kMovementStick);
-    if (activity_sticks) move.script = *analogue;
-    if (mode == ContextTouchMode::kMinigame && !activity_sticks) move.visible = false;
+    if (arrows) {
+      const float r = std::max(radius, edge * 0.078f);
+      const float x = viewport.safe_x + padding + r;
+      const float y = bottom - padding - stick_radius;
+      // The entire layout is mirrored below. Keep the arrows in reading order.
+      const float second_x = x + 2 * r + gap;
+      add(A::kSteerLeft, "LEFT", 0, 0, options.left_handed ? second_x : x, y, r);
+      add(A::kSteerRight, "RIGHT", 0, 0, options.left_handed ? x : second_x, y, r);
+    } else {
+      auto& move = add(A::kMove, vehicle ? "STEER" : "MOVE", 0, 0,
+                       viewport.safe_x + padding + stick_radius, bottom - padding - stick_radius,
+                       stick_radius, true, K::kMovementStick);
+      if (activity_sticks) move.script = *analogue;
+      if (mode == ContextTouchMode::kMinigame && !activity_sticks) move.visible = false;
+    }
     if (activity_sticks) {
       auto& right_stick = add(A::kActivityRightStick, "LOOK", 0, 0,
                               right - padding - stick_radius, bottom - padding - stick_radius,
-                              stick_radius, move.visible, K::kRightStick);
-      right_stick.script = move.script;
+                              stick_radius, true, K::kRightStick);
+      right_stick.script = *analogue;
     }
     if (mode == ContextTouchMode::kOnFoot || mode == ContextTouchMode::kPhone) {
       if (options.melee) {
@@ -451,8 +470,8 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
       primary(A::kCameraCycle, "CAMERA", X_INPUT_GAMEPAD_BACK, 0, 3, V::kV);
     } else if (vehicle) {
       primary(A::kAccelerate, "THROTTLE", 0, 2, 0, V::kW);
-      primary(A::kVehicleFire, "FIRE", X_INPUT_GAMEPAD_LEFT_SHOULDER, 0, 1, V::kLButton);
-      primary(A::kBrake, "BRAKE", 0, 1, 2, V::kS);
+      primary(A::kVehicleFire, "FIRE", X_INPUT_GAMEPAD_LEFT_SHOULDER, 0, arrows ? 2 : 1, V::kLButton);
+      primary(A::kBrake, "BRAKE", 0, 1, arrows ? 1 : 2, V::kS);
       primary(A::kHandbrake, "HANDBRAKE", X_INPUT_GAMEPAD_RIGHT_SHOULDER, 0, 3, V::kSpace);
     } else if (mode == ContextTouchMode::kParachuteFreefall) {
       primary(A::kDeploy, "DEPLOY", 0, 0, 0, V::kLButton);
@@ -476,6 +495,32 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
   }
 
 
+
+  if (phone) {
+    // A/B now mean select/back. Do not show run/reload or a melee alias.
+    for (size_t i = 0; i < layout.control_count; ++i) {
+      auto& c = layout.controls[i];
+      if (c.pad_buttons & (X_INPUT_GAMEPAD_A | X_INPUT_GAMEPAD_B)) c.visible = false;
+    }
+    // Place a D-pad between the radar and the movement stick. Reserve these
+    // targets before distributing script prompts. The phone stays on the
+    // right even when the ordinary game controls are mirrored.
+    const float r = std::clamp(radius, edge * 0.042f, edge * 0.048f);
+    const float stride = 2 * r + edge * 0.014f;
+    const float x = viewport.safe_x + padding + r + stride;
+    const float y = viewport.safe_y + viewport.safe_height * 0.575f;
+    const auto key = [&](A action, const char* label, uint16_t button, float col, float row) {
+      const float target = x + col * stride;
+      add(action, label, button, 0, options.left_handed ? viewport.safe_x + right - target : target,
+          y + row * stride, r);
+    };
+    key(A::kPhoneUp, "UP", X_INPUT_GAMEPAD_DPAD_UP, 0, -1);
+    key(A::kPhoneDown, "DOWN", X_INPUT_GAMEPAD_DPAD_DOWN, 0, 1);
+    key(A::kPhoneLeft, "LEFT", X_INPUT_GAMEPAD_DPAD_LEFT, -1, 0);
+    key(A::kPhoneRight, "RIGHT", X_INPUT_GAMEPAD_DPAD_RIGHT, 1, 0);
+    key(A::kPhoneAccept, "SELECT", X_INPUT_GAMEPAD_A, 2, -0.55f);
+    key(A::kPhoneBack, "BACK", X_INPUT_GAMEPAD_B, 2, 0.55f);
+  }
 
   // Accepted native help tokens use available space in the active layout.
   size_t script_index = 0;
@@ -578,67 +623,26 @@ ContextTouchLayout BuildSemanticLayout(ContextTouchMode mode, const ContextTouch
   };
 
   if (options.editing) {
-    constexpr std::array<std::pair<A, const char*>, 12> edit = {{
+    const char* profile = mode == ContextTouchMode::kVehicleAutomobile ? "CAR" :
+                          mode == ContextTouchMode::kVehicleBike ? "BIKE" :
+                          mode == ContextTouchMode::kVehicleHelicopter ? "HELI" :
+                          mode == ContextTouchMode::kVehicleBoat ? "BOAT" :
+                          mode == ContextTouchMode::kVehiclePassenger ? "PASSENGER" :
+                          options.armed ? "ARMED" : "ON FOOT";
+    const std::array<std::pair<A, const char*>, 15> edit = {{
+      {A::kEditProfile,profile}, {A::kEditUndo,"UNDO"}, {A::kEditRedo,"REDO"},
       {A::kEditDone,"DONE"}, {A::kEditReset,"RESET"}, {A::kEditSmaller,"SIZE -"},
       {A::kEditLarger,"SIZE +"}, {A::kEditOpacity,"OPACITY"}, {A::kEditHandedness,"MIRROR"},
       {A::kEditFloating,"STICK"}, {A::kEditCameraSpeed,"CAM SPEED"}, {A::kEditAimSpeed,"AIM SPEED"},
       {A::kEditVehicleSpeed,"CAR CAM"}, {A::kEditFlightSpeed,"FLIGHT CAM"}, {A::kEditInvertY,"INVERT Y"}}};
-    const float r = std::min(24.0f, edge * 0.075f);
+    const float r = std::clamp(edge * 0.048f, std::min(22.0f, edge * 0.07f), edge * 0.075f);
     for (const auto& [action, label] : edit) {
       compact(action, label, 0, 0, true, K::kUtility, V::kNone, r, true);
     }
   }
 
 
-  if (options.phone_visible || mode == ContextTouchMode::kPhone) {
-    const float phone_radius = utility_radius;
-    const float phone_step = phone_radius * 2.0f + gap;
-    const float phone_y = viewport.safe_y + padding + utility_radius * 2.0f + gap + phone_radius;
-    const float phone_x = std::max(viewport.safe_x + padding + phone_step + phone_radius,
-        std::min(cx, right - padding - radius * 2.0f - step - gap - phone_step - phone_radius));
-    struct PhoneButton {
-      A action;
-      const char* label;
-      uint16_t buttons;
-      float x;
-      float y;
-    };
-    const std::array phone_buttons = {
-      PhoneButton{A::kPhoneUp, "UP", X_INPUT_GAMEPAD_DPAD_UP, phone_x, phone_y},
-      PhoneButton{A::kPhoneLeft, "LEFT", X_INPUT_GAMEPAD_DPAD_LEFT, phone_x - phone_step, phone_y + phone_step},
-      PhoneButton{A::kPhoneDown, "DOWN", X_INPUT_GAMEPAD_DPAD_DOWN, phone_x, phone_y + phone_step},
-      PhoneButton{A::kPhoneRight, "RIGHT", X_INPUT_GAMEPAD_DPAD_RIGHT, phone_x + phone_step, phone_y + phone_step},
-      PhoneButton{A::kPhoneAccept, "SELECT", X_INPUT_GAMEPAD_A, phone_x - phone_step * 0.5f, phone_y + phone_step * 2.0f},
-      PhoneButton{A::kPhoneBack, "BACK", X_INPUT_GAMEPAD_B, phone_x + phone_step * 0.5f, phone_y + phone_step * 2.0f},
-    };
-    bool cluster_fits = true;
-    for (const auto& button : phone_buttons) {
-      cluster_fits &= button.x - phone_radius >= viewport.safe_x + padding &&
-                      button.y - phone_radius >= viewport.safe_y + padding &&
-                      button.x + phone_radius <= right - padding &&
-                      button.y + phone_radius <= bottom - padding &&
-                      !overlaps_weapon_hud(button.x, button.y, phone_radius);
-      for (size_t i = 0; i < layout.control_count; ++i) {
-        const auto& other = layout.controls[i];
-        if (!other.visible || other.kind == K::kLookSurface) continue;
-        const float dx = button.x - other.center_x, dy = button.y - other.center_y;
-        const float separation = phone_radius + other.radius + gap * 0.25f;
-        if (dx * dx + dy * dy < separation * separation) cluster_fits = false;
-      }
-    }
-    // Retain the directional cluster when it fits. Activity sticks and the
-    // editor can occupy that region, so use free compact slots in that case.
-    for (const auto& button : phone_buttons) {
-      if (cluster_fits) {
-        add(button.action, button.label, button.buttons, 0, button.x, button.y, phone_radius);
-      } else {
-        compact(button.action, button.label, button.buttons, 0);
-      }
-    }
-  }
-
   const bool on_foot = mode == ContextTouchMode::kOnFoot || mode == ContextTouchMode::kPhone;
-  const bool phone = options.phone_visible || mode == ContextTouchMode::kPhone;
   if (on_foot) {
     compact(A::kContext, "ENTER", X_INPUT_GAMEPAD_Y, 0,
             !options.melee && (options.can_enter_vehicle || options.editing) && !phone,
@@ -775,18 +779,44 @@ std::optional<ContextTouchHudBounds> MapContextTouchHudBounds(
   return ValidHudBounds(mapped) ? std::optional(mapped) : std::nullopt;
 }
 
+ContextTouchHudBounds ContextPhoneBounds(const ContextTouchViewport& viewport) noexcept {
+  // The guest exposes the visibility flag but no stable phone screen rectangle.
+  return {viewport.safe_x + viewport.safe_width * 0.66f, viewport.safe_y + viewport.safe_height * 0.28f,
+          viewport.safe_x + viewport.safe_width, viewport.safe_y + viewport.safe_height};
+}
+
 bool ApplyContextTouchHudReservation(
     ContextTouchLayout& layout,
-    const std::optional<ContextTouchHudBounds>& bounds) noexcept {
-  if (!bounds || !ValidHudBounds(*bounds)) return true;
+    const std::optional<ContextTouchHudBounds>& weapon) noexcept {
+  const auto phone = ContextPhoneBounds(layout.viewport);
+  const bool has_weapon = weapon && ValidHudBounds(*weapon);
+  if (!layout.phone_visible && !has_weapon) return true;
+  const auto* bounds = layout.phone_visible ? &phone : &*weapon;
+  const auto blocked = [&](float x, float y, float r) {
+    return (layout.phone_visible && HudOverlapsCircle(phone, x, y, r, layout.viewport)) ||
+           (has_weapon && HudOverlapsCircle(*weapon, x, y, r, layout.viewport));
+  };
   const size_t count = std::min(layout.control_count, layout.controls.size());
+  const auto overlaps_keypad = [&](const ContextTouchControl& c) {
+    if (!layout.phone_visible || (c.action >= TouchAction::kPhoneUp && c.action <= TouchAction::kPhoneBack))
+      return false;
+    for (size_t j = 0; j < count; ++j) {
+      const auto& key = layout.controls[j];
+      if (!key.visible || key.action < TouchAction::kPhoneUp || key.action > TouchAction::kPhoneBack)
+        continue;
+      const float dx = c.center_x - key.center_x, dy = c.center_y - key.center_y;
+      const float separation = c.radius + key.radius;
+      if (dx * dx + dy * dy < separation * separation) return true;
+    }
+    return false;
+  };
   std::array<bool, ContextTouchLayout::kMaximumControls> affected{};
   bool any_affected = false;
   for (size_t i = 0; i < count; ++i) {
     auto& control = layout.controls[i];
     if (!control.visible || control.native_hud || control.kind == ContextTouchControlKind::kLookSurface ||
         !std::isfinite(control.radius) || control.radius <= 0.0f ||
-        !HudOverlapsCircle(*bounds, control.center_x, control.center_y, control.radius, layout.viewport)) continue;
+        (!blocked(control.center_x, control.center_y, control.radius) && !overlaps_keypad(control))) continue;
     affected[i] = any_affected = true;
     // Pending circles must not block one another at their old HUD positions.
     control.visible = false;
@@ -813,11 +843,12 @@ bool ApplyContextTouchHudReservation(
     const float maximum_y = bottom - padding - r;
     const bool editor_control =
         (control.action >= TouchAction::kEditDone && control.action <= TouchAction::kEditAimSpeed) ||
-        (control.action >= TouchAction::kEditVehicleSpeed && control.action <= TouchAction::kEditInvertY);
+        (control.action >= TouchAction::kEditVehicleSpeed && control.action <= TouchAction::kEditInvertY) ||
+        (control.action >= TouchAction::kEditProfile && control.action <= TouchAction::kEditRedo);
     if (minimum_x > maximum_x || minimum_y > maximum_y) { all_placed = false; continue; }
     const auto available = [&](float x, float y) {
       if (!std::isfinite(x) || !std::isfinite(y) || x < minimum_x || x > maximum_x ||
-          y < minimum_y || y > maximum_y || HudOverlapsCircle(*bounds, x, y, r, viewport)) return false;
+          y < minimum_y || y > maximum_y || blocked(x, y, r)) return false;
       // This pass runs after mirroring and saved placement, so these are the
       // final screen coordinates, matching compact placement's radar reserve.
       if (!editor_control && x - r < viewport.safe_x + viewport.safe_width * 0.34f &&
@@ -883,7 +914,8 @@ bool ApplyContextTouchHudReservation(
 
 bool ContextTouchLayoutEquivalent(const ContextTouchLayout& left,
                                   const ContextTouchLayout& right) noexcept {
-  if (left.mode != right.mode || left.control_count != right.control_count ||
+  if (left.mode != right.mode || left.phone_visible != right.phone_visible ||
+      left.control_count != right.control_count ||
       left.viewport.generation != right.viewport.generation ||
       left.viewport.output_width != right.viewport.output_width ||
       left.viewport.output_height != right.viewport.output_height ||
@@ -949,6 +981,23 @@ int32_t ContextTouchAxis(float displacement, float radius) noexcept {
   }
   const float normalized = std::clamp(displacement / radius, -1.0f, 1.0f);
   return static_cast<int32_t>(std::lround(normalized * static_cast<float>(kActionExtent)));
+}
+
+int32_t ContextSteeringAxis(int32_t axis, int sensitivity_pct) noexcept {
+  // Change the slope near center while keeping a full stick at full lock.
+  const double gain = std::clamp(sensitivity_pct, 25, 200) / 100.0;
+  const double x = std::clamp(axis / double(kActionExtent), -1.0, 1.0);
+  return static_cast<int32_t>(std::lround(kActionExtent * gain * x / (1 + (gain - 1) * std::abs(x))));
+}
+
+int32_t ContextSteeringButtons(double left_seconds, double right_seconds, int sensitivity_pct) noexcept {
+  // Negative means released. Opposite inputs cancel. A brief tap gets a small
+  // initial deflection, then a held button reaches full lock in 180 ms at 100%.
+  if ((left_seconds >= 0) == (right_seconds >= 0)) return 0;
+  const double held = left_seconds >= 0 ? left_seconds : right_seconds;
+  const double gain = std::clamp(sensitivity_pct, 25, 200) / 100.0;
+  const double amount = std::min(1.0, 0.22 + 0.78 * held * gain / 0.18);
+  return static_cast<int32_t>(std::lround((left_seconds >= 0 ? -1.0 : 1.0) * kActionExtent * amount));
 }
 
 ContextTouchOverlayTransform BuildContextTouchOverlayTransform(const ContextTouchViewport& viewport,

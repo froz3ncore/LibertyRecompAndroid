@@ -411,6 +411,9 @@ class Presenter {
   // Thread-safe snapshot of the exact final guest-output rectangle last
   // calculated by the common presenter path.
   GuestOutputTransform GetGuestOutputTransform() const;
+  uint32_t last_presented_guest_frame() const {
+    return last_presented_guest_frame_.load(std::memory_order_acquire);
+  }
   // For simplicity, may be called repeatedly even if no changes have been made.
   void SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConfig& new_config);
 
@@ -796,6 +799,9 @@ class Presenter {
 
   // For calling from the painting implementations if requested.
   void ExecuteUIDrawersFromUIThread(UIDrawContext& ui_draw_context);
+  void SetLastPresentedGuestFrame(uint32_t frame) const {
+    last_presented_guest_frame_.store(frame, std::memory_order_release);
+  }
 
   Window* connected_window() const { return window_; }
 
@@ -1028,6 +1034,7 @@ class Presenter {
   GuestOutputPaintConfig guest_output_paint_config_;
 
   mutable std::mutex guest_output_transform_mutex_;
+  mutable std::atomic<uint32_t> last_presented_guest_frame_{0};
   mutable GuestOutputTransform guest_output_transform_;
 
   // Single-producer-multiple-consumers (lock-free SPSC + consumer lock) mailbox

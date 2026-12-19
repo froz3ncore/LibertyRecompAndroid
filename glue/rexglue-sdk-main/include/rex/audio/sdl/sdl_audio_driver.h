@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <rex/audio/audio_driver.h>
+#include <rex/audio/audio_rebuffer_policy.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -28,7 +29,7 @@ namespace rex::audio::sdl {
 class SDLAudioDriver : public AudioDriver {
  public:
   SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore,
-                 uint32_t prebuffer_blocks = 12);
+                 uint32_t prebuffer_blocks = 12, uint32_t max_queue_blocks = 32);
   ~SDLAudioDriver() override;
 
   bool Initialize();
@@ -63,6 +64,7 @@ class SDLAudioDriver : public AudioDriver {
   bool has_first_submit_ = false;
   std::chrono::steady_clock::time_point first_submit_time_{};
   bool underrun_active_ = false;
+  AudioRebufferPolicy rebuffer_policy_;
   std::array<float, frame_channels_> last_samples_ = {};
   std::vector<float> callback_scratch_;
 

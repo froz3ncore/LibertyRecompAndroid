@@ -29,8 +29,35 @@
 #include "input/context_touch_fade.h"
 #include "input/context_touch_settings.h"
 #include "input/gamepad_touch_overlay.h"
+#include "input/mobile_touch_motion.h"
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 REXCVAR_DECLARE(bool, gta4_touch_trace);
+REXCVAR_DEFINE_BOOL(gta4_touch_symbols, false, "GTA IV/Input/Touch",
+                    "Use pictograms for common actions in the mobile layout");
+REXCVAR_DEFINE_BOOL(gta4_touch_aim_lock, false, "GTA IV/Input/Touch",
+                    "Hold aim briefly (0.45s) to lock aiming on until tapped again");
+REXCVAR_DEFINE_STRING(gta4_touch_stick_mode, "auto", "GTA IV/Input/Touch",
+                      "Movement stick display mode: auto, fixed, floating, or invisible")
+    .allowed({"auto", "fixed", "floating", "invisible"});
+REXCVAR_DEFINE_BOOL(gta4_touch_normalize, true, "GTA IV/Input/Touch",
+                    "Use the same camera speed for the same fraction of screen height");
+REXCVAR_DEFINE_INT32(gta4_touch_walk_ms, 35, "GTA IV/Input/Touch",
+                     "Walking stick smoothing in milliseconds (zero disables)").range(0, 100);
+REXCVAR_DEFINE_BOOL(gta4_touch_steering_buttons, false, "GTA IV/Input/Touch",
+                    "Use left and right steering buttons in cars");
+REXCVAR_DEFINE_INT32(gta4_touch_steer_pct, 100, "GTA IV/Input/Touch",
+                     "Car steering response (percent)").range(25, 200);
+REXCVAR_DEFINE_INT32(gta4_touch_look_pct, 100, "GTA IV/Input/Touch",
+                     "On-foot touch camera speed (percent)").range(10, 300);
+REXCVAR_DEFINE_INT32(gta4_touch_aim_pct, 100, "GTA IV/Input/Touch",
+                     "Touch aiming speed (percent)").range(10, 300);
+REXCVAR_DEFINE_INT32(gta4_touch_vehicle_pct, 100, "GTA IV/Input/Touch",
+                     "Vehicle touch camera speed (percent)").range(10, 300);
+REXCVAR_DEFINE_INT32(gta4_touch_flight_pct, 100, "GTA IV/Input/Touch",
+                     "Flight touch camera speed (percent)").range(10, 300);
 
 namespace gta4::input {
 bool ContextTouchHudLayoutActive() noexcept {
@@ -57,6 +84,7 @@ constexpr double kReferenceFrameSeconds = 1.0 / 60.0;
 constexpr double kPinchUnitsPerPixel = 12.0;
 constexpr double kWeaponWheelHoldSeconds = 0.35;
 constexpr uint64_t kWeaponWheelHoldNanoseconds = 350000000;
+constexpr double kAimLockHoldSeconds = 0.45;
 constexpr uint64_t kWeaponCycleRetryEpochs = 6;
 constexpr uint32_t kNoWeaponSelection = std::numeric_limits<uint32_t>::max();
 
@@ -114,6 +142,8 @@ struct PointerOwner {
   float y = 0.0f;
   double look_dx = 0.0;
   double look_dy = 0.0;
+  bool dragging_camera = false;
+  bool floating_origin = false;
   bool composite_fire = false;
   ContextTouchControl fire_control{};
   bool pinch_member = false;
@@ -121,6 +151,8 @@ struct PointerOwner {
   bool wheel_opened = false;
   bool wheel_consumed = false;
   int8_t weapon_swipe = 0;
+  bool aim_lock_unlocking = false;
+  bool aim_lock_engaged = false;
 };
 
 struct NativePulse {
@@ -129,11 +161,19 @@ struct NativePulse {
   ContextTouchControl control{};
 };
 
+constexpr std::array kEditModes{
+    ContextTouchMode::kOnFoot, ContextTouchMode::kOnFoot, ContextTouchMode::kVehicleAutomobile,
+    ContextTouchMode::kVehicleBike, ContextTouchMode::kVehicleHelicopter,
+    ContextTouchMode::kVehicleBoat, ContextTouchMode::kVehiclePassenger};
+
 struct RuntimeState {
   std::mutex mutex;
   ContextTouchLayout layout{};
   TouchContextSnapshot context{};
   ContextTouchPreferences preferences{};
+  TouchWalkFilter walk_filter{};
+  TouchGyro gyro{};
+  bool gyro_aim_only = false;
   uint64_t epoch = 0;
   uint64_t frozen_epoch = 0;
   uint64_t layout_generation = 1;
@@ -155,6 +195,10 @@ struct RuntimeState {
   uint32_t presentation_transition_depth = 0;
   bool editing = false;
   bool editor_pending = false;
+  size_t editor_profile = 0;
+  TouchAction editor_selected = TouchAction::kNone;
+  bool aim_locked = false;
+  ContextTouchControl aim_locked_control{};
   bool editor_session = false;
   bool editor_closing = false;
   uint64_t editor_close_started_ns = 0;
@@ -275,8 +319,14 @@ bool IsStick(const ContextTouchControl& control) {
          control.kind == ContextTouchControlKind::kRightStick;
 }
 
+bool IsCameraDragButton(const ContextTouchControl& control) {
+  // Melee block shares the run action but has no Shift binding.
+  return control.action == TouchAction::kAim || control.action == TouchAction::kFreeAim ||
+         (control.action == TouchAction::kRunSprint && control.key == rex::ui::VirtualKey::kShift);
+}
+
 bool IsCamera(const ContextTouchControl& control) {
-  return control.kind == ContextTouchControlKind::kLookSurface ||
+  return control.kind == ContextTouchControlKind::kLookSurface || IsCameraDragButton(control) ||
          control.action == TouchAction::kFire || control.action == TouchAction::kVehicleFire;
 }
 
@@ -315,6 +365,8 @@ size_t ActivityGestureIndex(const ContextTouchControl& control) {
 }
 
 void CancelAllLocked() {
+  g_runtime.walk_filter = {};
+  g_runtime.gyro = {};
   for (auto& gesture : g_runtime.activity_gestures) gesture.Cancel();
   g_runtime.activity_frame = {};
   g_runtime.activity_previous_buttons = g_runtime.activity_pressed_buttons = 0;
@@ -335,6 +387,8 @@ void CancelAllLocked() {
   g_runtime.weapon_last_slot = kNoWeaponSelection;
   g_runtime.weapon_cycle_epoch = 0;
   g_runtime.weapon_cycle_attempts = 0;
+  g_runtime.aim_locked = false;
+  g_runtime.aim_locked_control = {};
   g_runtime.look_quantizer_x.Reset();
   g_runtime.look_quantizer_y.Reset();
   g_runtime.zoom_quantizer.Reset();
@@ -487,10 +541,8 @@ void RecalculateAxesLocked() {
     (void)id;
     if (owner.editing || !IsStick(owner.control)) continue;
     const bool left = owner.control.kind == ContextTouchControlKind::kMovementStick;
-    const float center_x = left && g_runtime.preferences.floating_stick ? owner.start_x
-                                                                       : owner.control.center_x;
-    const float center_y = left && g_runtime.preferences.floating_stick ? owner.start_y
-                                                                       : owner.control.center_y;
+    const float center_x = owner.floating_origin ? owner.start_x : owner.control.center_x;
+    const float center_y = owner.floating_origin ? owner.start_y : owner.control.center_y;
     float dx = owner.x - center_x;
     float dy = owner.y - center_y;
     const float distance = std::hypot(dx, dy);
@@ -503,6 +555,11 @@ void RecalculateAxesLocked() {
     const int32_t y = ContextTouchAxis(dy, owner.control.radius);
     if (left) {
       g_runtime.movement_x = x;
+      if (g_runtime.layout.mode == ContextTouchMode::kVehicleAutomobile &&
+          !g_runtime.context.activity.valid &&
+          owner.control.script.kind != TouchScriptQueryKind::kAnalogueSticks) {
+        g_runtime.movement_x = ContextSteeringAxis(x, REXCVAR_GET(gta4_touch_steer_pct));
+      }
       g_runtime.movement_y = y;
     } else {
       g_runtime.right_x = x;
@@ -548,9 +605,11 @@ void RefreshLayoutLocked(uint64_t epoch, bool frontend, bool map) {
   }
   if (context_changed || activity_changed || native_ui_changed || geometry_changed || editing != g_runtime.editing ||
       preferences.left_handed != g_runtime.preferences.left_handed ||
-      preferences.floating_stick != g_runtime.preferences.floating_stick) {
+      preferences.floating_stick != g_runtime.preferences.floating_stick ||
+      preferences.invisible_stick != g_runtime.preferences.invisible_stick) {
     CancelAllLocked();
   }
+  if (!editing) g_runtime.editor_selected = TouchAction::kNone;
   if (context_changed) {
     g_runtime.script_availability.clear();
     g_runtime.scoped_seen_epoch = 0;
@@ -567,9 +626,7 @@ void RefreshLayoutLocked(uint64_t epoch, bool frontend, bool map) {
   ContextTouchMode mode = ContextTouchMode::kDisabled;
   if (enabled) {
     if (editing) {
-      mode = context.valid ? context.base_mode : ContextTouchMode::kOnFoot;
-      if (mode == ContextTouchMode::kDisabled || mode == ContextTouchMode::kFrontend ||
-          mode == ContextTouchMode::kMap) mode = ContextTouchMode::kOnFoot;
+      mode = kEditModes[g_runtime.editor_profile];
     } else if (context.valid && context.native_input_allowed) {
       mode = context.base_mode;
       if (g_runtime.parachute_generation == context.generation &&
@@ -609,18 +666,37 @@ void RefreshLayoutLocked(uint64_t epoch, bool frontend, bool map) {
       }
     }
   }
+  const bool aim_lock_enabled = g_runtime.preferences.aim_lock || REXCVAR_GET(gta4_touch_aim_lock);
+  if (!aim_lock_enabled || g_runtime.editing || mode != ContextTouchMode::kOnFoot ||
+      context.phone_visible || !context.gameplay_allowed || context.frontend || context.map ||
+      context.cutscene || context.loading) {
+    g_runtime.aim_locked = false;
+    g_runtime.aim_locked_control = {};
+  } else {
+    for (auto& [id, owner] : g_runtime.pointers) {
+      (void)id;
+      if (!owner.editing && !owner.aim_lock_unlocking && !owner.aim_lock_engaged &&
+          (owner.control.action == TouchAction::kAim || owner.control.action == TouchAction::kFreeAim) &&
+          owner.held_seconds >= kAimLockHoldSeconds) {
+        g_runtime.aim_locked = true;
+        g_runtime.aim_locked_control = owner.control;
+        owner.aim_lock_engaged = true;
+      }
+    }
+  }
   const auto scripts = context.native_input_allowed && !frontend && !map
                            ? ActiveScriptControlsLocked(epoch) : std::vector<TouchScriptControl>{};
   ContextTouchLayoutOptions options{
       .contextual = true,
-      .phone_visible = context.phone_visible,
-      .armed = editing || (context.weapon_known && context.armed),
-      .aiming = context.aiming,
+      .steering_buttons = REXCVAR_GET(gta4_touch_steering_buttons),
+      .phone_visible = !editing && context.phone_visible,
+      .armed = editing ? g_runtime.editor_profile == 1 : (context.weapon_known && context.armed),
+      .aiming = !editing && context.aiming,
       .free_aim_available = editing || (context.aim_settings_known &&
           (context.alternate_aim_setting ? context.aim_threshold != 0
                                         : context.aim_threshold == 0 || context.aim_threshold > 11)),
-      .in_cover = context.cover_known && context.in_cover,
-      .melee = (context.melee_known && context.melee) || context.activity.native_combat,
+      .in_cover = !editing && context.cover_known && context.in_cover,
+      .melee = !editing && ((context.melee_known && context.melee) || context.activity.native_combat),
       .scoped_zoom = scoped,
       .can_enter_vehicle = editing || context.can_enter_vehicle,
       .editing = editing,
@@ -650,7 +726,27 @@ void RefreshLayoutLocked(uint64_t epoch, bool frontend, bool map) {
     ApplyContextTouchSavedLayout(next);
     ApplyContextTouchHudReservation(next, options.weapon_hud_bounds);
   }
-  if (mode != g_runtime.layout.mode) CancelAllLocked();
+  if (mode != g_runtime.layout.mode || next.phone_visible != g_runtime.layout.phone_visible) {
+    // A held gameplay button must not become a phone selection (or vice versa).
+    // Preserve the pedals. A floating stick might be under the new keypad,
+    // so while the phone is visible only the fixed stick can own movement.
+    if (mode != g_runtime.layout.mode) {
+      CancelAllLocked();
+    } else {
+      g_runtime.outgoing_layout.reset();
+      for (auto it = g_runtime.pointers.begin(); it != g_runtime.pointers.end();) {
+        const auto& c = it->second.control;
+        if ((IsStick(c) && !it->second.floating_origin && !next.phone_visible) ||
+            c.action == TouchAction::kAccelerate || c.action == TouchAction::kBrake ||
+            c.action == TouchAction::kSteerLeft || c.action == TouchAction::kSteerRight) {
+          ++it;
+          continue;
+        }
+        CancelOwnerLocked(it->first, it->second);
+        it = g_runtime.pointers.erase(it);
+      }
+    }
+  }
   for (auto it = g_runtime.pointers.begin(); it != g_runtime.pointers.end();) {
     auto& owner = it->second;
     size_t match = next.control_count;
@@ -696,6 +792,10 @@ bool PointInside(const ContextTouchControl& control, float x, float y) {
 
 size_t FindControlLocked(float x, float y) {
   const auto& layout = g_runtime.layout;
+  if (layout.phone_visible) {
+    const auto phone = ContextPhoneBounds(layout.viewport);
+    if (x >= phone.left && y >= phone.top) return layout.control_count;
+  }
   for (size_t i = 0; i < layout.control_count; ++i) {
     const auto& c = layout.controls[i];
     if (c.visible && c.kind != ContextTouchControlKind::kLookSurface &&
@@ -705,8 +805,16 @@ size_t FindControlLocked(float x, float y) {
     const auto& c = layout.controls[i];
     if (c.visible && c.kind == ContextTouchControlKind::kActivitySurface && PointInside(c, x, y)) return i;
   }
+  const auto stick_mode = [&]() -> uint8_t {
+    const auto& ov = REXCVAR_GET(gta4_touch_stick_mode);
+    if (ov == "fixed") return 0;
+    if (ov == "floating") return 1;
+    if (ov == "invisible") return 2;
+    return g_runtime.preferences.StickMode();
+  }();
+  const bool floating_active = stick_mode != 0;
   const auto& v = layout.viewport;
-  if (!g_runtime.editing && g_runtime.preferences.floating_stick &&
+  if (!g_runtime.editing && !layout.phone_visible && floating_active &&
       x >= v.safe_x && x <= v.safe_x + v.safe_width &&
       y >= v.safe_y + v.safe_height * 0.35f && y <= v.safe_y + v.safe_height) {
     const float middle = v.safe_x + v.safe_width * 0.5f;
@@ -816,8 +924,16 @@ void UpdatePinchLocked() {
   }
 }
 
+bool HasSteeringButtonsLocked() {
+  const auto& layout = g_runtime.layout;
+  return layout.mode == ContextTouchMode::kVehicleAutomobile &&
+         std::any_of(layout.controls.begin(), layout.controls.begin() + layout.control_count,
+                     [](const auto& c) { return c.action == TouchAction::kSteerLeft && c.visible; });
+}
+
 void UpdateCompositeLocked(PointerOwner& owner, uint64_t epoch) {
   if (owner.control.action != TouchAction::kAccelerate) return;
+  if (HasSteeringButtonsLocked()) return;
   const ContextTouchControl* fire = nullptr;
   for (size_t i = 0; i < g_runtime.layout.control_count; ++i) {
     const auto& c = g_runtime.layout.controls[i];
@@ -849,8 +965,21 @@ void UpdateOwnerPositionLocked(PointerOwner& owner, float x, float y, uint64_t e
       owner.weapon_swipe = dx < 0 ? -1 : 1;
   }
   if (!owner.editing && IsCamera(owner.control) && !owner.pinch_member) {
-    owner.look_dx += double(x) - owner.x;
-    owner.look_dy += double(y) - owner.y;
+    // Ignore thumb jitter on a held button. Only the portion past the
+    // threshold moves the camera, including a fast first swipe.
+    if (!owner.dragging_camera && IsCameraDragButton(owner.control)) {
+      const double dx = double(x) - owner.start_x, dy = double(y) - owner.start_y;
+      const double distance = std::hypot(dx, dy);
+      const double threshold = owner.control.radius * 0.12;
+      if (distance > threshold) {
+        owner.dragging_camera = true;
+        owner.look_dx += dx * (1.0 - threshold / distance);
+        owner.look_dy += dy * (1.0 - threshold / distance);
+      }
+    } else {
+      owner.look_dx += double(x) - owner.x;
+      owner.look_dy += double(y) - owner.y;
+    }
   }
   owner.x = x;
   owner.y = y;
@@ -951,16 +1080,49 @@ bool OnPointerEvent(const rex::input::AbsolutePointerEvent& event, PPCContext&, 
     const auto control = g_runtime.layout.controls[index];
     if (control.kind == ContextTouchControlKind::kUtility && !IsHeldUtility(control.action)) {
       CancelAllLocked();
-      HandleContextTouchEditorAction(control.action, g_runtime.layout);
+      if (control.action == TouchAction::kEditProfile) {
+        g_runtime.editor_profile = (g_runtime.editor_profile + 1) % kEditModes.size();
+        g_runtime.editor_selected = TouchAction::kNone;
+        ClearContextTouchHistory();
+      } else {
+        if (control.action == TouchAction::kEditFloating) {
+          rex::cvar::SetFlagByName("gta4_touch_stick_mode", "auto");
+        }
+        HandleContextTouchEditorAction(control.action, g_runtime.layout, g_runtime.editor_selected);
+        if (control.action == TouchAction::kEditDone || control.action == TouchAction::kEditReset) {
+          g_runtime.editor_selected = TouchAction::kNone;
+        }
+      }
       RefreshLayoutLocked(epoch, g_runtime.context.frontend, g_runtime.context.map);
       return true;
     }
     if (ControlAlreadyOwnedLocked(control) ||
         (g_runtime.editing && control.kind == ContextTouchControlKind::kLookSurface)) return false;
+    const auto stick_mode = [&]() -> uint8_t {
+      const auto& ov = REXCVAR_GET(gta4_touch_stick_mode);
+      if (ov == "fixed") return 0;
+      if (ov == "floating") return 1;
+      if (ov == "invisible") return 2;
+      return g_runtime.preferences.StickMode();
+    }();
+    bool aim_unlocking = false;
+    if (!g_runtime.editing && g_runtime.aim_locked &&
+        (control.action == TouchAction::kAim || control.action == TouchAction::kFreeAim)) {
+      g_runtime.aim_locked = false;
+      g_runtime.aim_locked_control = {};
+      aim_unlocking = true;
+    }
     PointerOwner owner{.control_index = index, .control = control, .down_epoch = epoch,
                        .down_timestamp_ns = event.timestamp_ns,
                        .start_x = x, .start_y = y, .x = x, .y = y,
-                       .editing = g_runtime.editing};
+                       .floating_origin = control.kind == ContextTouchControlKind::kMovementStick &&
+                                          !g_runtime.layout.phone_visible && stick_mode != 0,
+                       .editing = g_runtime.editing,
+                       .aim_lock_unlocking = aim_unlocking};
+    if (owner.editing) {
+      g_runtime.editor_selected = control.action;
+      if (g_runtime.pointers.empty()) BeginContextTouchEdit();
+    }
     g_runtime.pointers.emplace(event.pointer_id, owner);
     if (!owner.editing && control.kind == ContextTouchControlKind::kActivitySurface) {
       g_runtime.activity_gestures[ActivityGestureIndex(control)].Begin(control.activity_gesture,
@@ -979,6 +1141,28 @@ bool OnPointerEvent(const rex::input::AbsolutePointerEvent& event, PPCContext&, 
   if (pointer == g_runtime.pointers.end()) return false;
   auto& owner = pointer->second;
   const bool cancelled = event.phase == rex::input::AbsolutePointerPhase::kCancel || !finite;
+  // A thumb can slide between the two arrows or between gas and brake.
+  // Transfer ownership only within the same pair, never to a nearby fire button.
+  if (!cancelled && !owner.editing && HasSteeringButtonsLocked()) {
+    using A = TouchAction;
+    const auto action = owner.control.action;
+    const auto other = action == A::kSteerLeft ? A::kSteerRight :
+                       action == A::kSteerRight ? A::kSteerLeft :
+                       action == A::kAccelerate ? A::kBrake :
+                       action == A::kBrake ? A::kAccelerate : A::kNone;
+    for (size_t i = 0; other != A::kNone && i < g_runtime.layout.control_count; ++i) {
+      const auto& target = g_runtime.layout.controls[i];
+      if (!target.visible || target.action != other || !PointInside(target, x, y)) continue;
+      CancelOwnerLocked(event.pointer_id, owner);
+      owner.control_index = i;
+      owner.control = target;
+      owner.held_seconds = 0.0;
+      owner.composite_fire = false;
+      PressControlLocked(target, epoch);
+      g_runtime.native_pulses.push_back({event.pointer_id, epoch, target});
+      break;
+    }
+  }
   if (!cancelled) UpdateOwnerPositionLocked(owner, x, y, epoch, event.timestamp_ns);
   if (event.phase == rex::input::AbsolutePointerPhase::kMove && !cancelled) {
     RecalculateAxesLocked();
@@ -1076,17 +1260,24 @@ void MergeNativeControl(TouchNativePadState& pad, const ContextTouchControl& con
   }
 }
 
-double CameraSensitivityLocked() {
+bool AimingLocked() {
+  if (g_runtime.aim_locked) return true;
   for (const auto& [id, owner] : g_runtime.pointers) {
     (void)id;
     if (owner.control.action == TouchAction::kAim || owner.control.action == TouchAction::kFreeAim)
-      return g_runtime.preferences.aim_sensitivity;
+      return true;
   }
-  if (g_runtime.context.aiming || g_runtime.scoped_zoom) return g_runtime.preferences.aim_sensitivity;
+  return g_runtime.context.aiming || g_runtime.scoped_zoom;
+}
+
+double CameraSensitivityLocked() {
+  if (AimingLocked())
+    return g_runtime.preferences.aim_sensitivity * REXCVAR_GET(gta4_touch_aim_pct) / 100.0;
   if (g_runtime.layout.mode == ContextTouchMode::kVehicleHelicopter || IsParachute(g_runtime.layout.mode))
-    return g_runtime.preferences.flight_sensitivity;
-  if (IsVehicle(g_runtime.layout.mode)) return g_runtime.preferences.vehicle_sensitivity;
-  return g_runtime.preferences.camera_sensitivity;
+    return g_runtime.preferences.flight_sensitivity * REXCVAR_GET(gta4_touch_flight_pct) / 100.0;
+  if (IsVehicle(g_runtime.layout.mode))
+    return g_runtime.preferences.vehicle_sensitivity * REXCVAR_GET(gta4_touch_vehicle_pct) / 100.0;
+  return g_runtime.preferences.camera_sensitivity * REXCVAR_GET(gta4_touch_look_pct) / 100.0;
 }
 
 void MergeWeaponSelectionLocked(TouchNativePadState& pad, uint64_t epoch) {
@@ -1155,6 +1346,10 @@ void FreezeLocked(uint64_t epoch) {
     dy += std::exchange(owner.look_dy, 0.0);
   }
   const double sensitivity = CameraSensitivityLocked();
+  const double scale = TouchLookScale(g_runtime.layout.viewport.safe_height, REXCVAR_GET(gta4_touch_normalize));
+  if (g_runtime.gyro_aim_only && !AimingLocked()) g_runtime.gyro = {};
+  dx = dx * scale + std::exchange(g_runtime.gyro.dx, 0.0);
+  dy = dy * scale + std::exchange(g_runtime.gyro.dy, 0.0);
   if (g_runtime.preferences.invert_camera_y) dy = -dy;
   g_runtime.look_x = g_runtime.look_quantizer_x.Quantize(dx, sensitivity, kLookUnitsPerPixel,
       g_runtime.frame_seconds, kReferenceFrameSeconds);
@@ -1172,14 +1367,31 @@ void FreezeLocked(uint64_t epoch) {
   g_runtime.zoom = g_runtime.scoped_zoom ? g_runtime.zoom_quantizer.Quantize(
       zoom, 1.0, kPinchUnitsPerPixel, g_runtime.frame_seconds, kReferenceFrameSeconds) : 0;
   TouchNativePadState pad{.epoch = epoch};
+  // Integrate once per poll, never per finger event. Leave vehicles,
+  // analogue minigames and phone navigation unfiltered.
+  const bool walking = g_runtime.layout.mode == ContextTouchMode::kOnFoot &&
+      !g_runtime.layout.phone_visible && !g_runtime.context.activity.valid &&
+      !g_runtime.editor_session && std::any_of(g_runtime.pointers.begin(), g_runtime.pointers.end(),
+          [](const auto& p) {
+            return p.second.control.kind == ContextTouchControlKind::kMovementStick &&
+                   p.second.control.script.kind != TouchScriptQueryKind::kAnalogueSticks;
+          });
+  g_runtime.walk_filter.Update(g_runtime.movement_x, g_runtime.movement_y, g_runtime.frame_seconds,
+                               REXCVAR_GET(gta4_touch_walk_ms), walking);
   pad.active = !g_runtime.editor_session && g_runtime.context.input_user_known &&
       g_runtime.layout.mode != ContextTouchMode::kDisabled &&
       g_runtime.context.native_input_allowed &&
       !g_runtime.context.frontend && !g_runtime.context.map;
   if (pad.active) {
+    double steer_left = -1.0, steer_right = -1.0;
+    const auto record_steering = [&](TouchAction action, double held) {
+      if (action == TouchAction::kSteerLeft) steer_left = std::max(steer_left, held);
+      if (action == TouchAction::kSteerRight) steer_right = std::max(steer_right, held);
+    };
     for (const auto& [id, owner] : g_runtime.pointers) {
       (void)id;
       if (owner.editing) continue;
+      record_steering(owner.control.action, owner.held_seconds);
       MergeNativeControl(pad, owner.control);
       if (owner.composite_fire) MergeNativeControl(pad, owner.fire_control);
       if (g_runtime.scoped_zoom && owner.control.action == TouchAction::kZoomIn) g_runtime.zoom = -255;
@@ -1187,12 +1399,19 @@ void FreezeLocked(uint64_t epoch) {
     }
     for (const auto& pulse : g_runtime.native_pulses) {
       if (pulse.epoch == epoch) {
+        record_steering(pulse.control.action, 0.0);
         MergeNativeControl(pad, pulse.control);
         if (g_runtime.scoped_zoom && pulse.control.action == TouchAction::kZoomIn) g_runtime.zoom = -255;
         if (g_runtime.scoped_zoom && pulse.control.action == TouchAction::kZoomOut) g_runtime.zoom = 255;
       }
     }
+    if (g_runtime.aim_locked) {
+      MergeNativeControl(pad, g_runtime.aim_locked_control);
+    }
     if (!g_runtime.context.activity.valid || g_runtime.context.activity.native_combat) {
+      if (steer_left >= 0 || steer_right >= 0) {
+        g_runtime.movement_x = ContextSteeringButtons(steer_left, steer_right, REXCVAR_GET(gta4_touch_steer_pct));
+      }
       pad.left_x = NativeAxis(g_runtime.movement_x);
       pad.left_y = NativeAxis(-g_runtime.movement_y);
       pad.right_x = NativeAxis(g_runtime.right_x);
@@ -1344,6 +1563,83 @@ uint32_t ParachuteQueryValueLocked(TouchScriptQueryKind kind, uint32_t action,
 
 }  // namespace
 
+#if defined(__ANDROID__)
+extern "C" JNIEXPORT __attribute__((used)) void JNICALL
+Java_com_libertyrecomp_TouchGyroscope_nativeSample(JNIEnv*, jclass, jfloat x, jfloat y,
+    jint rotation, jlong timestamp, jfloat gain, jboolean aim_only) {
+  std::lock_guard lock(g_runtime.mutex);
+  const auto& ctx = g_runtime.context;
+  const auto mode = g_runtime.layout.mode;
+  if (!timestamp || !g_runtime.initialized || !ctx.gameplay_allowed || ctx.frontend || ctx.map ||
+      ctx.phone_visible || ctx.cutscene || ctx.loading || ctx.activity.valid || g_runtime.editor_session ||
+      (mode != ContextTouchMode::kOnFoot && !IsVehicle(mode)) || (aim_only && !AimingLocked())) {
+    g_runtime.gyro = {};
+    return;
+  }
+  g_runtime.gyro_aim_only = aim_only;
+  g_runtime.gyro.Sample(x, y, rotation, timestamp, gain);
+}
+
+static bool TouchPanelAvailable() {
+  const auto ctx = GetTouchContextSnapshot();
+  if (ctx.loading || !(ctx.frontend || ctx.map)) return false;
+  std::lock_guard lock(g_runtime.mutex);
+  return g_runtime.initialized && !g_runtime.editor_session;
+}
+
+extern "C" JNIEXPORT __attribute__((used)) jboolean JNICALL
+Java_com_libertyrecomp_TouchSessionPanel_nativeAvailable(JNIEnv*, jclass) {
+  return TouchPanelAvailable();
+}
+
+// Keep the in-game controls on the same persistent settings as the layout
+// editor. The launcher's per-device camera multipliers are applied separately.
+extern "C" JNIEXPORT __attribute__((used)) jintArray JNICALL
+Java_com_libertyrecomp_TouchSessionPanel_nativeRead(JNIEnv* env, jclass) {
+  if (!TouchPanelAvailable()) return nullptr;
+  const auto p = GetContextTouchPreferences();
+  const auto pct = [](float value) { return static_cast<jint>(std::lround(value * 100)); };
+  jint stick_mode = static_cast<jint>(p.StickMode());
+  const auto& ov = REXCVAR_GET(gta4_touch_stick_mode);
+  if (ov == "fixed") stick_mode = 0;
+  else if (ov == "floating") stick_mode = 1;
+  else if (ov == "invisible") stick_mode = 2;
+  const jint aim_lock = (p.aim_lock || REXCVAR_GET(gta4_touch_aim_lock)) ? 1 : 0;
+  const jint values[] = {pct(p.button_scale), pct(p.opacity), pct(p.camera_sensitivity),
+      pct(p.aim_sensitivity), pct(p.vehicle_sensitivity), pct(p.flight_sensitivity),
+      p.left_handed, stick_mode, p.invert_camera_y, aim_lock};
+  auto result = env->NewIntArray(std::size(values));
+  if (result) env->SetIntArrayRegion(result, 0, std::size(values), values);
+  return result;
+}
+
+extern "C" JNIEXPORT __attribute__((used)) jboolean JNICALL
+Java_com_libertyrecomp_TouchSessionPanel_nativeApply(JNIEnv* env, jclass, jintArray values,
+                                                     jboolean edit) {
+  jint v[10];
+  if (!values || env->GetArrayLength(values) != std::size(v) || !TouchPanelAvailable()) return false;
+  env->GetIntArrayRegion(values, 0, std::size(v), v);
+  if (env->ExceptionCheck()) return false;
+  auto p = GetContextTouchPreferences();
+  p.button_scale = v[0] / 100.f;
+  p.opacity = v[1] / 100.f;
+  p.camera_sensitivity = v[2] / 100.f;
+  p.aim_sensitivity = v[3] / 100.f;
+  p.vehicle_sensitivity = v[4] / 100.f;
+  p.flight_sensitivity = v[5] / 100.f;
+  p.left_handed = v[6] != 0;
+  p.SetStickMode(static_cast<uint8_t>(std::clamp<jint>(v[7], 0, 2)));
+  p.invert_camera_y = v[8] != 0;
+  p.aim_lock = v[9] != 0;
+  rex::cvar::SetFlagByName("gta4_touch_stick_mode", "auto");
+  rex::cvar::SetFlagByName("gta4_touch_aim_lock", p.aim_lock ? "true" : "false");
+  SetContextTouchPreferences(p);
+  const bool saved = FlushContextTouchSettings();
+  if (edit && saved) RequestContextTouchEditor();
+  return saved;
+}
+#endif
+
 void InitializeContextTouchControls() noexcept {
   {
     std::lock_guard lock(g_runtime.mutex);
@@ -1383,6 +1679,11 @@ void ShutdownContextTouchControls() noexcept {
 void RequestContextTouchEditor() noexcept {
   std::lock_guard lock(g_runtime.mutex);
   CancelAllLocked();
+  ClearContextTouchHistory();
+  g_runtime.editor_profile = 0;
+  for (size_t i = 2; i < kEditModes.size(); ++i) {
+    if (kEditModes[i] == g_runtime.context.base_mode) g_runtime.editor_profile = i;
+  }
   if (!g_runtime.editor_session) {
     g_runtime.fade.Reset();
     g_runtime.last_drawable = {};
@@ -1497,13 +1798,24 @@ ContextTouchOverlaySnapshot BuildOverlaySnapshotLocked() {
   if ((!g_runtime.editing && (g_runtime.context.frontend || g_runtime.context.map)) ||
       g_runtime.layout.mode == ContextTouchMode::kFrontend ||
       g_runtime.layout.mode == ContextTouchMode::kMap) return {};
+  const auto stick_mode = [&]() -> uint8_t {
+    const auto& ov = REXCVAR_GET(gta4_touch_stick_mode);
+    if (ov == "fixed") return 0;
+    if (ov == "floating") return 1;
+    if (ov == "invisible") return 2;
+    return g_runtime.preferences.StickMode();
+  }();
   ContextTouchOverlaySnapshot snapshot{
       .layout = g_runtime.layout,
       .movement_x = static_cast<float>(g_runtime.movement_x),
       .movement_y = static_cast<float>(g_runtime.movement_y),
       .right_x = static_cast<float>(g_runtime.right_x),
       .right_y = static_cast<float>(g_runtime.right_y),
+      .invisible_stick = stick_mode == 2,
+      .aim_locked = g_runtime.aim_locked,
+      .editor_selected = g_runtime.editing ? g_runtime.editor_selected : TouchAction::kNone,
       .editor = g_runtime.editing,
+      .symbols = REXCVAR_GET(gta4_touch_symbols),
       .visible = g_runtime.layout.mode != ContextTouchMode::kDisabled,
   };
   for (const auto& [id, owner] : g_runtime.pointers) {
@@ -1511,8 +1823,8 @@ ContextTouchOverlaySnapshot BuildOverlaySnapshotLocked() {
     if (owner.control_index < snapshot.active.size()) snapshot.active[owner.control_index] = 1;
     if (owner.control.kind == ContextTouchControlKind::kMovementStick && !owner.editing) {
       snapshot.movement_owned = true;
-      snapshot.movement_origin_x = g_runtime.preferences.floating_stick ? owner.start_x : owner.control.center_x;
-      snapshot.movement_origin_y = g_runtime.preferences.floating_stick ? owner.start_y : owner.control.center_y;
+      snapshot.movement_origin_x = owner.floating_origin ? owner.start_x : owner.control.center_x;
+      snapshot.movement_origin_y = owner.floating_origin ? owner.start_y : owner.control.center_y;
     }
     if (owner.composite_fire) {
       for (size_t i = 0; i < snapshot.layout.control_count; ++i) {
@@ -1525,6 +1837,15 @@ ContextTouchOverlaySnapshot BuildOverlaySnapshotLocked() {
         const auto& c = snapshot.layout.controls[i];
         if (c.visible && c.action == TouchAction::kWeaponSelect && c.weapon_slot == *slot)
           snapshot.active[i] = 1;
+      }
+    }
+  }
+  if (g_runtime.aim_locked && !g_runtime.editing) {
+    for (size_t i = 0; i < snapshot.layout.control_count; ++i) {
+      const auto a = snapshot.layout.controls[i].action;
+      if (a == g_runtime.aim_locked_control.action &&
+          (a == TouchAction::kAim || a == TouchAction::kFreeAim)) {
+        snapshot.active[i] = 2;
       }
     }
   }

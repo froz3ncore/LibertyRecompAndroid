@@ -245,6 +245,7 @@ struct DcIdentity {
 };
 constexpr bool HasUiDrawExecutor(uint32_t vtable) noexcept {
   switch (vtable) {
+    case 0x8200138C:
     case 0x820013A8:
     case 0x820013C4:
     case 0x820013E0:

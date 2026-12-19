@@ -115,6 +115,13 @@ panel, with FSR's sharpening look.
 |---|---|
 | `--android_surface=WxH` | Fixes the size of the Android surface, for example `1280x720`. The display hardware scales it to the panel. Read by the app before the game starts. Currently broken together with `--gta4_output_height_cap`: the picture is drawn into a corner of the screen. |
 | `--gta4_reflection_aa=off` | No MSAA on the low-resolution reflection captures. Saves some GPU time at no visible cost. *Restart.* |
+| `--gta4_reflection_resolution=original` | Reflection capture resolution preset: `original` (default on Android), `half` (1/2), `quarter` (1/4), `1080p`, or `full`. Per-family overrides (`--gta4_water_reflection_resolution`, `--gta4_environment_reflection_resolution`, `--gta4_mirror_reflection_resolution`) accept the same values plus `inherit`. *Restart.* |
+| `--gta4_native_pipeline_compile_threads=1` | Background worker threads for Vulkan pipeline compilation (1–5, default 1). *Restart.* |
+| `--gta4_native_startup_prewarm=false` | Experimental. Preloads up to 128 frequent shaders from learned `.recipes` at startup (1 s soft budget) when `--gta4_native_pipeline_prewarm=true`. *Restart.* |
+| `--gta4_native_converted_texture_disk_cache=false` | Experimental. Disk cache (256 fixed slots, ≤ 1 MiB each) for CPU-decoded base levels of large 2D textures. *Restart.* |
+| `--gta4_native_hitch_threshold_ms=50` | Frame interval threshold in milliseconds for recording the most recent 16 frame hitches (`0` disables recording). |
+| `--gta4_native_hitch_log=false` | Logs per-stage hitch breakdowns when frame intervals exceed `--gta4_native_hitch_threshold_ms` and prints a recent-16 summary on shutdown. |
+| `--audio_adaptive_rebuffer=false` | Experimental. After an audio underrun, holds silence until an adaptive recovery cushion (2–6 blocks, ~11–32 ms) accumulates instead of resuming on a single block. Off by default for A/B testing. |
 | `--gta4_stale_object_guard=true` | Default on. Prevents a crash when the game frees an object another thread still uses (see [PORTING.md](PORTING.md#5-stability)). |
 | `--gta4_native_skip_pixel_shaders=2673E2AF` | Default. Draws using these pixel shader hashes are skipped. `2673E2AF` is a deferred light-volume shader that hangs the GPU under Turnip. Set it to an empty value to test it on another driver. |
 | `--gta4_native_water_reflection_min_indices=0` | Default 0 (off). Skips draws with fewer indices than this in the water reflection, for example `300`. Small objects disappear from the reflection; at the bridge the reflection is ~500 mostly small draws. Live. |
@@ -123,8 +130,21 @@ panel, with FSR's sharpening look.
 | `--android_pin_hot_threads=false` | Default off. Keeps the busiest threads on the big CPU cores. It made those threads faster on the Retroid Pocket 5 but did not raise the frame rate. Live. |
 | `--install_game_source=PATH` / `--install_update_source=PATH` | Installation sources, instead of the `install/` folder. |
 | `--audio_maxqframes=32` | Audio blocks queued ahead of playback (1-64, each ~5.3 ms), which is also the audio delay. Default 32 (~170 ms) on Android since 0.5.7.7; it was 64 (~340 ms behind the picture). 16 (~85 ms) is tighter but can stutter during frame hitches on slower devices; raise it if the sound crackles. *Restart.* |
-| `--touch_controls=auto` | On-screen controls. `auto` shows them whenever no gamepad is connected, `on` always shows them, `off` never does. |
-| `--gta4_touch_layout=gamepad` | `gamepad` (default): a fixed on-screen Xbox 360 controller with floating sticks. `context`: upstream's context-sensitive touch layout. |
+| `--touch_controls=auto` | Launcher → Touch layout → Show controls. `auto` hides controls when a gamepad is connected, `on` always shows them, `off` hides them. |
+| `--gta4_touch_layout=gamepad` | Launcher → Touch layout. Xbox (`gamepad`, default) uses a fixed controller with floating sticks. Mobile (`context`) changes actions for walking, combat and driving. Swipe empty space to look around and tap the minimap to pause. Changes apply on the next game launch. |
+| `--gta4_touch_steering_buttons=false` | Mobile only. Switch cars to steering arrows and adjacent pedals. Tap to nudge, hold to turn further, or slide between arrows or pedals. Bikes, aircraft and scripted analog stick controls keep their sticks. |
+| `--gta4_touch_steer_pct=100` | Car steering response, 25–200%. A higher value increases stick response near the center or reduces time to full lock with arrows. |
+| `--gta4_touch_look_pct=100` | On-foot camera speed, 10–300% of the saved touch preference. Drag on Run, Aim or Fire to look while holding the button. |
+| `--gta4_touch_aim_pct=100` | Aiming and scope camera speed, 10–300%. |
+| `--gta4_touch_vehicle_pct=100` | Vehicle camera speed, 10–300%, independent of steering. |
+| `--gta4_touch_flight_pct=100` | Helicopter and parachute camera speed, 10–300%. |
+| `--gta4_touch_normalize=true` | Scale camera swipes to a reference height of 720. Disable for the old pixel-based response. |
+| `--gta4_touch_walk_ms=35` | Walking stick smoothing time in milliseconds, 0–100. Zero disables smoothing. Release stops immediately. |
+| `--gta4_touch_symbols=false` | Show original vector icons for 45+ gameplay actions (on-foot, combat, driving, flight, phone) and keep text for editing. |
+| `--gta4_touch_aim_lock=false` | Mobile only. Hold Aim for ~0.45 s to lock aiming hands-free until tapped again (auto-clears on vehicle/phone/pause/cutscene). Also toggleable in-game via Pause → Touch. |
+| `--gta4_touch_stick_mode=auto` | Mobile movement stick mode override: `auto` (follow `touch-controls.ini`), `fixed`, `floating`, or `invisible` (hidden until touched). |
+| `--android_touch_gyro=off` | Android launcher option for mobile controls. Choose `aim` or `always` to enable gyro input during gameplay. |
+| `--android_touch_gyro_pct=100` | Gyroscope sensitivity, 10–300%. The pause menu's Touch panel adjusts the base camera speeds saved in `LibertyRecomp/touch-controls.ini`. |
 | `--touch_controls_controller_only=true` | Default on Android. In `auto` mode, only a game controller hides the touch controls. Keyboards and mice are ignored, because handhelds report their built-in buttons as both. |
 
 > [!WARNING]

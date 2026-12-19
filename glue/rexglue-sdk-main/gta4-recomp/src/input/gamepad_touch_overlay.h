@@ -17,7 +17,8 @@ namespace gta4::input {
 // reaches the title through the same touch gamepad provider, exactly like a
 // physical controller would.
 
-// gta4_touch_layout is "gamepad".
+// gta4_touch_layout is "gamepad" or "liberty".
+bool TouchHostMenuOpen() noexcept;
 bool GamepadTouchLayoutSelected() noexcept;
 // Selected and the touch controls are currently shown (touch_controls).
 bool GamepadTouchOverlayVisible() noexcept;

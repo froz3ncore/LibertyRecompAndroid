@@ -53,12 +53,24 @@ inline void ClaimNativeReflectionCaptureContent(
   state.write_kind = write_kind;
 }
 
-// Raising reflection resolution must not widen the title-visible LOD range.
-// GTA authors and resolves the complete mip contract; native storage mirrors
-// that count exactly at the higher physical resolution.
+// Raising reflection resolution must not widen the title-visible LOD range,
+// and lowering reflection resolution (half/quarter) must stay within the
+// Vulkan mip-chain limit for the physical extent.
 inline uint32_t GetNativeReflectionStorageMipLevelCount(
-    const NativeReflectionTarget&, uint32_t guest_mip_levels) {
-  return guest_mip_levels;
+    const NativeReflectionTarget& target, uint32_t guest_mip_levels) {
+  const uint32_t max_extent =
+      target.physical_width > target.physical_height ? target.physical_width
+                                                     : target.physical_height;
+  if (!max_extent || !guest_mip_levels) {
+    return guest_mip_levels;
+  }
+  uint32_t max_mips = 1;
+  uint32_t extent = max_extent;
+  while (extent > 1) {
+    extent >>= 1;
+    ++max_mips;
+  }
+  return guest_mip_levels < max_mips ? guest_mip_levels : max_mips;
 }
 
 using NativeReflectionRegistry =

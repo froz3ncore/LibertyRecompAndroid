@@ -26,10 +26,14 @@ class ContextTouchOverlay final : public rex::ui::ImGuiDialog {
 
  private:
   bool repaint_needed_ = false;
+  bool labels_initialized_ = false;
+  void InitializeLabels();
   static bool ResolveIcon(void* context, std::string_view id, ContextTouchIcon* icon);
   rex::ui::ImmediateDrawer* immediate_ = nullptr;
   std::filesystem::path icon_directory_;
   std::unordered_map<std::string, std::unique_ptr<rex::ui::ImmediateTexture>> icons_;
+  std::unique_ptr<rex::ui::ImmediateTexture> label_texture_;
+  std::unordered_map<std::string, ContextTouchIcon> labels_;
   size_t decoded_icon_bytes_ = 0;
   ContextTouchIconResolver icon_resolver_ = nullptr;
   void* icon_context_ = nullptr;

@@ -1,13 +1,19 @@
 #include "input/gamepad_touch_overlay.h"
+#include "input/liberty_touch_overlay.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 
 #include <SDL3/SDL_stdinc.h>
 #include <SDL3/SDL_touch.h>
@@ -17,9 +23,52 @@
 #include <rex/input/input.h>
 
 REXCVAR_DEFINE_STRING(gta4_touch_layout, "gamepad", "GTA IV/Input/Touch",
-                      "On-screen touch controls: gamepad (a fixed Xbox 360 controller) or context "
-                      "(the context-sensitive layout)")
-    .allowed({"gamepad", "context"});
+                      "On-screen touch controls: gamepad (fixed Xbox 360 controller), context "
+                      "(context-sensitive layout), or liberty (XHYN mobile layout)")
+    .allowed({"gamepad", "context", "liberty"});
+REXCVAR_DEFINE_BOOL(gta4_touch_animations, true, "GTA IV/Input/Touch",
+                    "Animate button press feedback in the Liberty touch layout");
+REXCVAR_DEFINE_BOOL(gta4_touch_icon_outline, true, "GTA IV/Input/Touch",
+                    "Draw circular outlines around Liberty touch icon buttons");
+REXCVAR_DEFINE_DOUBLE(gta4_touch_gamepad_scale, 1.0, "GTA IV/Input/Touch",
+                      "Overall button scale for the Liberty/gamepad touch overlay").range(0.5, 2.0);
+REXCVAR_DEFINE_DOUBLE(gta4_touch_gamepad_opacity, 1.0, "GTA IV/Input/Touch",
+                      "Overall opacity multiplier for the Liberty/gamepad touch overlay").range(0.0, 1.6);
+REXCVAR_DEFINE_STRING(gta4_touch_camera, "swipe", "GTA IV/Input/Touch",
+                      "Liberty touch camera mode: swipe or stick")
+    .allowed({"swipe", "stick"});
+REXCVAR_DEFINE_DOUBLE(gta4_touch_swipe_sensitivity, 1.0, "GTA IV/Input/Touch",
+                      "Swipe camera sensitivity for the Liberty touch layout").range(0.1, 8.0);
+REXCVAR_DEFINE_DOUBLE(gta4_touch_camera_scale, 1.0, "GTA IV/Input/Touch",
+                      "Right camera stick scale for the Liberty touch layout").range(0.5, 2.0);
+REXCVAR_DEFINE_DOUBLE(gta4_touch_camera_opacity, 1.0, "GTA IV/Input/Touch",
+                      "Right camera stick opacity for the Liberty touch layout").range(0.0, 1.6);
+
+#if REX_PLATFORM_ANDROID
+namespace {
+std::atomic<int> g_android_touch_editor_request{-1};
+}  // namespace
+
+extern "C" void GTA4_AndroidRequestTouchEditor() {
+  // Called from UpdateAndDrawLibertyTouchOverlay while state().mutex is held.
+  // Never lock overlay state here; resolve the active context when polled on the UI thread.
+  g_android_touch_editor_request.store(8, std::memory_order_release);
+}
+extern "C" void GTA4_AndroidTouchEditorClosed() {}
+
+extern "C" JNIEXPORT __attribute__((used)) jint JNICALL
+Java_com_libertyrecomp_LibertyActivity_nativePollTouchEditorRequest(JNIEnv*, jclass) {
+  int req = g_android_touch_editor_request.exchange(-1, std::memory_order_acq_rel);
+  if (req < 0) return -1;
+  if (req == 8) req = gta4::input::LibertyTouchEditorContext();
+  return (req >= 0 && req <= 7) ? req : 0;
+}
+
+extern "C" JNIEXPORT __attribute__((used)) void JNICALL
+Java_com_libertyrecomp_LibertyActivity_nativeReloadLibertyTouchLayout(JNIEnv*, jclass) {
+  gta4::input::ReloadLibertyTouchLayout();
+}
+#endif
 
 namespace gta4::input {
 namespace {
@@ -199,18 +248,28 @@ void Draw(ImDrawList* draw, ImFont* font, float font_size, const State& s) {
 
 }  // namespace
 
+bool TouchHostMenuOpen() noexcept {
+  return false;
+}
+
 bool GamepadTouchLayoutSelected() noexcept {
-  return REXCVAR_GET(gta4_touch_layout) == "gamepad";
+  const auto& layout = REXCVAR_GET(gta4_touch_layout);
+  return layout == "gamepad" || LibertyTouchLayoutActive(layout);
 }
 
 bool GamepadTouchOverlayVisible() noexcept {
-  if (!GamepadTouchLayoutSelected()) return false;
+  const auto& layout = REXCVAR_GET(gta4_touch_layout);
+  if (LibertyTouchLayoutActive(layout)) return LibertyTouchOverlayVisible();
+  if (layout != "gamepad") return false;
   std::lock_guard lock(state().mutex);
   return state().visible;
 }
 
 bool UpdateAndDrawGamepadTouchOverlay(ImDrawList* draw, ImFont* font, float font_size,
                                       float width, float height) noexcept {
+  if (LibertyTouchLayoutActive(REXCVAR_GET(gta4_touch_layout))) {
+    return UpdateAndDrawLibertyTouchOverlay(draw, font, font_size, width, height);
+  }
   auto& s = state();
   const bool visible = GamepadTouchLayoutSelected() && rex::input::TouchControlsVisible() &&
                        width > 0.0f && height > 0.0f;
@@ -299,6 +358,9 @@ bool UpdateAndDrawGamepadTouchOverlay(ImDrawList* draw, ImFont* font, float font
 }
 
 bool ReadGamepadTouchOverlay(uint32_t user, rex::input::X_INPUT_GAMEPAD* output) noexcept {
+  if (LibertyTouchLayoutActive(REXCVAR_GET(gta4_touch_layout))) {
+    return ReadLibertyTouchOverlay(user, output);
+  }
   if (!output || user != 0) return false;
   auto& s = state();
   std::lock_guard lock(s.mutex);

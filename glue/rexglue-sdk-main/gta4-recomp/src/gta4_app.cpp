@@ -41,7 +41,9 @@
 #include "input/context_touch_controls.h"
 #include "input/context_touch_overlay.h"
 #include "input/context_touch_settings.h"
+#include "ui/zh_text_overlay.h"
 #include "rpf_button_prompts.h"
+#include <imgui.h>
 #include <network/community_multiplayer.h>
 #include <network/gta4_voice_audio.h>
 
@@ -157,8 +159,8 @@ REXCVAR_DEFINE_DOUBLE(gta4_shadow_distance_scale, 2.0, "GTA IV/Graphics/Shadows"
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution, REX_PLATFORM_ANDROID ? "original" : "1080p",
                       "GTA IV/Graphics/Reflections",
-                      "Reflection resolution preset: original, 1080p, or full")
-    .allowed({"original", "1080p", "full"})
+                      "Reflection resolution preset: quarter, half, original, 1080p, or full")
+    .allowed({"quarter", "half", "original", "1080p", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_resolution_cap, "1440p", "GTA IV/Graphics/Reflections",
                       "Maximum Full reflection resolution: 1080p, 1440p, or display")
@@ -166,19 +168,19 @@ REXCVAR_DEFINE_STRING(gta4_reflection_resolution_cap, "1440p", "GTA IV/Graphics/
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_mirror_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
-                      "Mirror reflection override: inherit, original, 1080p, or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+                      "Mirror reflection override: inherit, quarter, half, original, 1080p, or full")
+    .allowed({"inherit", "quarter", "half", "original", "1080p", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_water_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
-                      "Water reflection override: inherit, original, 1080p, or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+                      "Water reflection override: inherit, quarter, half, original, 1080p, or full")
+    .allowed({"inherit", "quarter", "half", "original", "1080p", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_environment_reflection_resolution, "inherit",
                       "GTA IV/Graphics/Reflections/Advanced",
-                      "Vehicle/world environment reflection override: inherit, original, 1080p, "
+                      "Vehicle/world environment reflection override: inherit, quarter, half, original, 1080p, "
                       "or full")
-    .allowed({"inherit", "original", "1080p", "full"})
+    .allowed({"inherit", "quarter", "half", "original", "1080p", "full"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(gta4_reflection_aa, "original", "GTA IV/Graphics/Reflections",
                       "Native reflection capture anti-aliasing: original, off, 2x, or 4x")
@@ -1331,8 +1333,47 @@ void GTA4App::TitleProfileSyncWorkerMain() {
   }
 }
 
+void GTA4App::OnConfigureFonts(ImFontAtlas* atlas) {
+  if (!atlas || !gta4::zh_overlay::Pack::Load()) return;
+  static constexpr std::array<const char*, 6> kSansCandidates = {
+#if REX_PLATFORM_ANDROID
+      "/system/fonts/Roboto-Medium.ttf",
+      "/system/fonts/Roboto-Regular.ttf",
+      "/system/fonts/NotoSans-Regular.ttf",
+      "/system/fonts/DroidSans.ttf",
+      "/system/fonts/NotoSerif-Regular.ttf",
+      "/system/fonts/DroidSerif-Regular.ttf",
+#else
+      "C:\\Windows\\Fonts\\segoeui.ttf",
+      "C:\\Windows\\Fonts\\arial.ttf",
+      "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+      "/System/Library/Fonts/Helvetica.ttc",
+      "/System/Library/Fonts/SFNS.ttf",
+      "",
+#endif
+  };
+  static const ImWchar kLatinRanges[] = {0x0020, 0x00FF, 0};
+  std::error_code ec;
+  for (const char* path : kSansCandidates) {
+    if (!path || !*path || !std::filesystem::is_regular_file(path, ec)) continue;
+    ImFontConfig cfg;
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 1;
+    cfg.PixelSnapH = false;
+    if (ImFont* font = atlas->AddFontFromFileTTF(path, 36.0f, &cfg, kLatinRanges)) {
+      zh_latin_font_ = font;
+      REXLOG_INFO("zh-overlay: loaded Latin TTF font {}", path);
+      return;
+    }
+  }
+}
+
 void GTA4App::OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) {
   gta4::game_center::Initialize();
+  if (gta4::zh_overlay::Pack::Load()) {
+    zh_text_overlay_ = std::make_unique<gta4::ui::ZhTextOverlayDialog>(
+        drawer, immediate_drawer(), window(), zh_latin_font_);
+  }
   context_touch_overlay_ =
       std::make_unique<gta4::input::ContextTouchOverlay>(
           drawer, immediate_drawer(), native_config_path_.parent_path() / "touch-icons", window());
@@ -1387,6 +1428,7 @@ void GTA4App::OnShutdown() {
   }
   (void)gta4::input::FlushContextTouchSettings();
   gta4::input::ShutdownContextTouchControls();
+  zh_text_overlay_.reset();
   context_touch_overlay_.reset();
   rex::ui::UnregisterBind("bind_gta4_all_chat");
   rex::ui::UnregisterBind("bind_gta4_team_chat");

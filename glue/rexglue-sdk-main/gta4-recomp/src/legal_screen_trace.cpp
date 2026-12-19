@@ -116,6 +116,11 @@ extern "C" void sub_82144800(PPCContext& ctx, uint8_t* base) {
 
 extern "C" void sub_821F6E38(PPCContext& ctx, uint8_t* base) {
   const gta4::aspect::Scope layout_scope(gta4::aspect::TextUi(ctx, base));
+  // Stats scrolling rows (sub_8239B6C0 -> name/value) submit before MenuBodyUi
+  // enters; clip them to the divider band without enabling MenuBody layout scaling.
+  const uint32_t caller = uint32_t(ctx.lr);
+  const gta4::aspect::MenuBodyClipOverrideScope stats_clip(
+      caller == 0x8239BCB4u || caller == 0x8239BD10u);
   // Remember the full sentence before the engine word-wraps it: the batch
   // layer later only sees line fragments, so wrapped help/subtitle text can
   // only be translated by tracing fragments back to this full string.

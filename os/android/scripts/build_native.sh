@@ -21,6 +21,7 @@ CPU_FLAGS="-march=armv8.2-a -fno-emulated-tls"
 if [ ! -f "$BUILD_DIR/build.ninja" ] ||
    ! grep -q -- "-fno-emulated-tls" "$BUILD_DIR/CMakeCache.txt" ||
    ! grep -q "REXGLUE_ENABLE_FIDELITYFX:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" ||
+   ! grep -q "SDL_HAPTIC:BOOL=ON" "$BUILD_DIR/CMakeCache.txt" ||
    [ -n "${FIDELITYFX_SOURCE_DIR:-}" ]; then
   HOST_ARGS=()
   if ZSTD_DLL="$(command -v libzstd.dll || command -v zstd.dll)"; then
@@ -109,7 +110,16 @@ for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerStatus \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerState \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerSetMenuOpen \
-    Java_com_libertyrecomp_LibertyActivity_nativeQuickResumeBackground; do
+    Java_com_libertyrecomp_LibertyActivity_nativeQuickResumeBackground \
+    Java_com_libertyrecomp_TouchLabels_nativeInstall \
+    Java_com_libertyrecomp_TouchGyroscope_nativeSample \
+    Java_com_libertyrecomp_TouchSessionPanel_nativeAvailable \
+    Java_com_libertyrecomp_TouchSessionPanel_nativeRead \
+    Java_com_libertyrecomp_TouchSessionPanel_nativeApply \
+    Java_com_libertyrecomp_LibertyActivity_nativeInitPhoneVibration \
+    Java_com_libertyrecomp_LibertyActivity_nativeClearPhoneVibration \
+    Java_com_libertyrecomp_LibertyActivity_nativePollTouchEditorRequest \
+    Java_com_libertyrecomp_LibertyActivity_nativeReloadLibertyTouchLayout; do
   "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E " $symbol$" >/dev/null || {
     echo "!! $symbol is not exported from libmain.so"; exit 1; }
 done
@@ -140,6 +150,9 @@ fi
 # the local translator assets; absent pack simply leaves the feature off.
 if [ -f "$REPO/out/zh_full/zh_data.bin" ]; then
   cp "$REPO/out/zh_full/zh_data.bin" "$RES/zh_full.bin"
+fi
+if [ -f "$REPO/out/zh_full/zh_overlay.bin" ]; then
+  cp "$REPO/out/zh_full/zh_overlay.bin" "$RES/zh_overlay.bin"
 fi
 du -sh "$RES"
 echo "== done"

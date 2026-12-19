@@ -56,10 +56,11 @@ void SDLCALL ShutdownAudioSubsystem(void*) {
 }  // namespace
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore,
-                               uint32_t prebuffer_blocks)
+                               uint32_t prebuffer_blocks, uint32_t max_queue_blocks)
     : AudioDriver(memory),
       semaphore_(semaphore),
-      prebuffer_blocks_(prebuffer_blocks) {}
+      prebuffer_blocks_(prebuffer_blocks),
+      rebuffer_policy_(max_queue_blocks) {}
 
 SDLAudioDriver::~SDLAudioDriver() {
   assert_true(frames_queued_.empty());
@@ -172,6 +173,7 @@ bool SDLAudioDriver::Initialize() {
                            std::max<uint8_t>(sdl_device_channels_, 1));
   last_samples_.fill(0.0f);
   underrun_active_ = false;
+  rebuffer_policy_.Reset();
   has_first_submit_ = false;
   // Wait for a small guest prebuffer before starting playback so large OS audio
   // bursts (e.g. Android Legacy AudioTrack 80 ms callbacks) do not drain an empty
@@ -305,6 +307,7 @@ void SDLAudioDriver::FlushQueuedFrames() {
   }
   last_samples_.fill(0.0f);
   underrun_active_ = false;
+  rebuffer_policy_.Reset();
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -356,6 +359,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
   static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
 
   const bool muted = REXCVAR_GET(audio_mute);
+  const bool adaptive_rebuffer = REXCVAR_GET(audio_adaptive_rebuffer);
   while (additional_amount > 0) {
     const uint32_t needed_blocks =
         static_cast<uint32_t>((additional_amount + block_bytes - 1) / block_bytes);
@@ -370,8 +374,17 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         const uint32_t guest_zero = driver->guest_zero_frames_;
         driver->guest_zero_frames_ = 0;
         if (silent_fills) {
-          REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
-                      silent_fills, silent_fills + filled, driver->frames_queued_.size());
+          if (adaptive_rebuffer) {
+            REXAPU_WARN(
+                "audio: {} of {} blocks were silence (no guest frame ready), {} queued "
+                "(rebuffer_target={} underruns={})",
+                silent_fills, silent_fills + filled, driver->frames_queued_.size(),
+                driver->rebuffer_policy_.target_blocks(),
+                driver->rebuffer_policy_.underrun_events());
+          } else {
+            REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
+                        silent_fills, silent_fills + filled, driver->frames_queued_.size());
+          }
         } else if (filled) {
           REXAPU_INFO("audio: 10s stats filled={} silent=0 guest_zero={} queued={}",
                       filled, guest_zero, driver->frames_queued_.size());
@@ -379,9 +392,25 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         silent_fills = filled = 0;
         next_report = now + std::chrono::seconds(10);
       }
-      while (popped_count < batch_target && !driver->frames_queued_.empty()) {
-        popped[popped_count++] = driver->frames_queued_.front();
-        driver->frames_queued_.pop();
+      const uint32_t queued_before = static_cast<uint32_t>(driver->frames_queued_.size());
+      bool hold_for_rebuffer = false;
+      if (adaptive_rebuffer && queued_before > 0) {
+        hold_for_rebuffer = driver->rebuffer_policy_.ShouldHoldForRebuffer(queued_before);
+      }
+      if (!hold_for_rebuffer) {
+        while (popped_count < batch_target && !driver->frames_queued_.empty()) {
+          popped[popped_count++] = driver->frames_queued_.front();
+          driver->frames_queued_.pop();
+        }
+      }
+      if (adaptive_rebuffer) {
+        if (popped_count == 0 && !hold_for_rebuffer) {
+          driver->rebuffer_policy_.OnUnderrun();
+        } else if (popped_count > 0) {
+          driver->rebuffer_policy_.OnPlaybackBlocks(popped_count);
+        }
+      } else if (driver->rebuffer_policy_.rebuffering()) {
+        driver->rebuffer_policy_.Reset();
       }
       remaining_queued = driver->frames_queued_.size();
     }

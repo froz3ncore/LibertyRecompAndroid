@@ -11,6 +11,7 @@ an unused 128px region of one atlas. See zh_full.h for the binary layout.
 from __future__ import annotations
 
 import argparse
+import io
 import struct
 import sys
 import zlib
@@ -32,6 +33,12 @@ ATLAS_EXTENT = 2048
 BLOCK = 128              # retail glyph cell; a glyph quad samples its WHOLE block
 GRID = ATLAS_EXTENT // CELL
 MAGIC = b"ZHFL0006"
+
+OVERLAY_MAGIC = b"ZHOV0001"
+OVERLAY_ATLAS = 2048
+OVERLAY_CELL = 42        # 2048//42 = 48 -> 2304 full-res glyphs per page (2 pages = 4608)
+OVERLAY_INSET = 1        # 1px outer guard -> 40x40 active UV box inside 42x42 cell
+OVERLAY_ACTIVE = OVERLAY_CELL - 2 * OVERLAY_INSET
 
 REC_BASE, REC_STRIDE, DXT_BASE = 0xA100, 48, 0x40000
 SEPARATOR_INDEX = 17     # 0x8091, present in the text but has no glyph record
@@ -547,11 +554,79 @@ def main() -> int:
     args.out_dir.mkdir(parents=True, exist_ok=True)
     (args.out_dir / "zh_data.bin").write_bytes(head + body)
 
+    # --- high-resolution host overlay pack (unshrunk native fonts.xtd glyphs) ---
+    per_row = OVERLAY_ATLAS // OVERLAY_CELL
+    per_page = per_row * per_row
+    active_indices = [i for i, t in enumerate(tiles) if t is not None]
+    page_count = max(1, (len(active_indices) + per_page - 1) // per_page)
+    pages = [bytearray(OVERLAY_ATLAS * OVERLAY_ATLAS) for _ in range(page_count)]
+    overlay_slots: list[tuple[int, int, int, int]] = [(0, 0, 255, 0)] * glyph_count
+    simhei_hi = ImageFont.truetype("C:/Windows/Fonts/simhei.ttf", 34)
+    idx_to_char = {v: k for k, v in char_to_idx.items()}
+    for slot_order, index in enumerate(active_indices):
+        page_idx = slot_order // per_page
+        cell_idx = slot_order % per_page
+        px = (cell_idx % per_row) * OVERLAY_CELL
+        py = (cell_idx // per_row) * OVERLAY_CELL
+        page_buf = pages[page_idx]
+        if index < base_glyph_count:
+            rect = glyph_rect(index)
+            if rect is None:
+                continue
+            gx, gy, gw, gh, a, b, c, d = rect
+            ox = (a - 2) // 4
+            oy = (b - 2) // 4
+            dst_x0 = px + 5 + ox
+            dst_y0 = py + 3 + oy
+            for dy in range(gh):
+                ty = dst_y0 + dy
+                if ty < py + OVERLAY_INSET or ty >= py + OVERLAY_CELL - OVERLAY_INSET:
+                    continue
+                row_off = ty * OVERLAY_ATLAS
+                for dx in range(gw):
+                    tx = dst_x0 + dx
+                    if tx < px + OVERLAY_INSET or tx >= px + OVERLAY_CELL - OVERLAY_INSET:
+                        continue
+                    val = coverage(gx + dx, gy + dy)
+                    if val > page_buf[row_off + tx]:
+                        page_buf[row_off + tx] = val
+        else:
+            ch = idx_to_char[index]
+            tmp = Image.new("L", (64, 64), 0)
+            bb = ImageDraw.Draw(tmp).textbbox((0, 0), ch, font=simhei_hi)
+            cw, ch_h = bb[2] - bb[0], bb[3] - bb[1]
+            ox = px + (OVERLAY_CELL - cw) // 2 - bb[0]
+            oy = py + (OVERLAY_CELL - ch_h) // 2 - bb[1]
+            cell_im = Image.new("L", (OVERLAY_CELL, OVERLAY_CELL), 0)
+            ImageDraw.Draw(cell_im).text((ox - px, oy - py), ch, fill=255, font=simhei_hi)
+            cbuf = cell_im.tobytes()
+            for dy in range(OVERLAY_INSET, OVERLAY_CELL - OVERLAY_INSET):
+                row_off = (py + dy) * OVERLAY_ATLAS + px
+                src_off = dy * OVERLAY_CELL
+                page_buf[row_off + OVERLAY_INSET:row_off + OVERLAY_CELL - OVERLAY_INSET] = (
+                    cbuf[src_off + OVERLAY_INSET:src_off + OVERLAY_CELL - OVERLAY_INSET]
+                )
+        overlay_slots[index] = (px + OVERLAY_INSET, py + OVERLAY_INSET, page_idx, 1)
+
+    ov_head = struct.pack("<8sIIIIII", OVERLAY_MAGIC, glyph_count, OVERLAY_CELL,
+                          OVERLAY_ACTIVE, page_count, OVERLAY_ATLAS, 0)
+    ov_body = bytearray()
+    for px, py, pg, ink_flag in overlay_slots:
+        ov_body += struct.pack("<HHBB", px, py, pg, ink_flag)
+    for page_buf in pages:
+        png_io = io.BytesIO()
+        Image.frombytes("L", (OVERLAY_ATLAS, OVERLAY_ATLAS), bytes(page_buf)).save(
+            png_io, format="PNG", optimize=True)
+        png_bytes = png_io.getvalue()
+        ov_body += struct.pack("<I", len(png_bytes)) + png_bytes
+    (args.out_dir / "zh_overlay.bin").write_bytes(ov_head + ov_body)
+
     print(f"keys matched           : {len(common)}")
     print(f"unique english texts   : {len(eng_to_zh)}")
     print(f"glyph slots            : {need} placed in ink-free retail blocks at {CELL}px")
     print(f"blob bytes             : {len(blob)}")
     print(f"zh_data.bin            : {(args.out_dir/'zh_data.bin').stat().st_size} bytes")
+    print(f"zh_overlay.bin         : {(args.out_dir/'zh_overlay.bin').stat().st_size} bytes ({page_count}x{OVERLAY_ATLAS}px)")
     print("OK - Chinese pack generated from local Xbox 360 inputs")
     return 0
 

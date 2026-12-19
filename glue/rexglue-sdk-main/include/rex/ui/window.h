@@ -345,6 +345,9 @@ class Window {
   GuestOutputTransform GetGuestOutputTransform() const {
     return presenter_ ? presenter_->GetGuestOutputTransform() : GuestOutputTransform{};
   }
+  uint32_t GetLastPresentedGuestFrame() const {
+    return presenter_ ? presenter_->last_presented_guest_frame() : 0;
+  }
   virtual bool GetPhysicalSafeArea(int32_t& x_out, int32_t& y_out, int32_t& width_out,
                                    int32_t& height_out) const {
     x_out = 0;

@@ -46,6 +46,44 @@ int main() {
   ImGui::NewFrame();
   {
     ImDrawList draw(ImGui::GetDrawListSharedData());
+    for (auto mode : {ContextTouchMode::kOnFoot, ContextTouchMode::kVehicleAutomobile,
+                      ContextTouchMode::kVehicleHelicopter, ContextTouchMode::kParachuteFreefall}) {
+      for (bool phone : {false, true}) {
+        ContextTouchOverlaySnapshot sample;
+        sample.visible = true;
+        sample.layout = BuildContextTouchLayout(mode, View(1600,738), {},
+            {.contextual = true, .phone_visible = phone, .armed = true});
+        const int text = Render(draw, sample);
+        sample.symbols = true;
+        const int icons = Render(draw, sample);
+        assert(icons > 0 && icons != text);
+        sample.editor = true;
+        assert(Render(draw, sample) == text);
+      }
+    }
+    {
+      ContextTouchOverlaySnapshot stick;
+      stick.visible = true;
+      stick.symbols = true;
+      stick.layout = BuildContextTouchLayout(ContextTouchMode::kOnFoot, View(1600, 738), {},
+          {.contextual = true, .armed = true});
+      const int shown = Render(draw, stick);
+      stick.invisible_stick = true;
+      stick.movement_owned = false;
+      const int hidden = Render(draw, stick);
+      assert(hidden < shown);
+      stick.movement_owned = true;
+      stick.movement_origin_x = 300;
+      stick.movement_origin_y = 500;
+      assert(Render(draw, stick) == shown);
+      stick.invisible_stick = false;
+      for (size_t i = 0; i < stick.layout.control_count; ++i) {
+        if (stick.layout.controls[i].action == TouchAction::kAim) stick.active[i] = 2;
+      }
+      stick.aim_locked = true;
+      assert(Render(draw, stick) > shown);
+    }
+    std::cout << "PASS mobile pictograms (45+ actions), invisible stick, aim-lock ring and editor text\n";
     const std::pair<TouchActivityKind,TouchActivityPhase> cases[] = {
       {TouchActivityKind::kBowling,TouchActivityPhase::kStroke},
       {TouchActivityKind::kPool,TouchActivityPhase::kAim},

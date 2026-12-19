@@ -14,19 +14,28 @@
 
 namespace rex::graphics::gta4_native {
 
-// One compiler, with bounded admission including unconsumed results. Callers
-// publish results on their owner thread. Stop joins the active driver call;
-// shader modules, layouts, caches and the device must outlive this object.
+// Background compiler pool with bounded admission including unconsumed results.
+// Callers publish results on their owner thread. Stop joins active driver
+// calls; shader modules, layouts, caches and the device must outlive this
+// object.
 template <typename Key, typename Result, typename Hash>
 class NativePipelineCompiler {
  public:
   using Compile = std::function<Result()>;
-  explicit NativePipelineCompiler(size_t capacity, std::function<void()> idle = {})
-      : capacity_(std::max<size_t>(capacity, 1)), idle_(std::move(idle)),
-        thread_([this] { Run(); }) {}
+  explicit NativePipelineCompiler(size_t capacity, std::function<void()> idle = {},
+                                  size_t worker_count = 1)
+      : capacity_(std::max<size_t>(capacity, 1)), idle_(std::move(idle)) {
+    const size_t count = std::clamp<size_t>(worker_count, 1, 8);
+    threads_.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      threads_.emplace_back([this] { Run(); });
+    }
+  }
   ~NativePipelineCompiler() { Stop(); }
   NativePipelineCompiler(const NativePipelineCompiler&) = delete;
   NativePipelineCompiler& operator=(const NativePipelineCompiler&) = delete;
+
+  size_t WorkerCount() const { return threads_.size(); }
 
   bool Enqueue(const Key& key, Compile compile, bool demanded = false) {
     std::lock_guard lock(mutex_);
@@ -102,7 +111,9 @@ class NativePipelineCompiler {
   }
   void WaitUntilIdle() {
     std::unique_lock lock(mutex_);
-    changed_.wait(lock, [this] { return !active_ && queue_.empty(); });
+    changed_.wait(lock, [this] {
+      return active_workers_ == 0 && !idle_running_ && queue_.empty();
+    });
   }
   void Stop() {
     {
@@ -111,8 +122,10 @@ class NativePipelineCompiler {
       queue_.clear();
       changed_.notify_all();
     }
-    if (thread_.joinable()) {
-      thread_.join();
+    for (auto& thread : threads_) {
+      if (thread.joinable()) {
+        thread.join();
+      }
     }
   }
 
@@ -131,7 +144,7 @@ class NativePipelineCompiler {
       const Key key = queue_.front();
       queue_.pop_front();
       const auto job = jobs_.at(key);
-      active_ = true;
+      ++active_workers_;
       lock.unlock();
       Result result{};
       try {
@@ -143,17 +156,17 @@ class NativePipelineCompiler {
       lock.lock();
       job->result = std::move(result);
       job->compile = {};
-      active_ = false;
+      --active_workers_;
       changed_.notify_all();
-      if (!stopping_ && queue_.empty() && idle_) {
-        active_ = true;
+      if (!stopping_ && active_workers_ == 0 && queue_.empty() && idle_ && !idle_running_) {
+        idle_running_ = true;
         lock.unlock();
         try {
           idle_();
         } catch (...) {
         }
         lock.lock();
-        active_ = false;
+        idle_running_ = false;
         changed_.notify_all();
       }
     }
@@ -164,10 +177,11 @@ class NativePipelineCompiler {
   mutable std::mutex mutex_;
   std::condition_variable changed_;
   bool stopping_ = false;
-  bool active_ = false;
+  size_t active_workers_ = 0;
+  bool idle_running_ = false;
   std::deque<Key> queue_;
   std::unordered_map<Key, std::shared_ptr<Job>, Hash> jobs_;
-  std::thread thread_;
+  std::vector<std::thread> threads_;
 };
 
 }  // namespace rex::graphics::gta4_native

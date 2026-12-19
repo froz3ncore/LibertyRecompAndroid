@@ -47,6 +47,9 @@
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, REX_PLATFORM_ANDROID ? 32 : 64, "Audio",
     "Maximum buffered guest audio blocks (range 1-128). The backend selects the initial depth.");
+REXCVAR_DEFINE_BOOL(
+    audio_adaptive_rebuffer, false, "Audio",
+    "Use adaptive post-underrun recovery rebuffering (~11-32 ms) instead of resuming on a single block");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch

@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -122,6 +123,8 @@
 #include "native_probe_region.h"
 #include "native_pipeline_policy.h"
 #include "native_pipeline_compiler.h"
+#include "startup_shader_plan.h"
+#include "decoded_block_cache.h"
 #include "native_pipeline_recipe.h"
 #include "native_spirv_reflection.h"
 #include "native_stencil_volume_policy.h"
@@ -422,6 +425,21 @@ REXCVAR_DEFINE_STRING(
 REXCVAR_DEFINE_BOOL(
     gta4_native_pipeline_prewarm, true, "GTA IV/Graphics/Native Renderer",
     "Compile draw pipelines on the render worker as draw commands arrive, before frame recording");
+REXCVAR_DEFINE_BOOL(gta4_native_startup_prewarm, false, "GTA IV/Graphics/Native Renderer",
+                    "Preload frequent shaders from learned pipelines at startup")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gta4_native_converted_texture_disk_cache, false, "GTA IV/Graphics/Native Renderer",
+                    "Cache CPU-decoded base levels of large 2D textures on disk")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_UINT32(gta4_native_pipeline_compile_threads, 1, "GTA IV/Graphics/Native Renderer",
+                      "Background worker threads for Vulkan pipeline compilation (1-5)")
+    .range(1u, 5u)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(gta4_native_hitch_threshold_ms, 50.0, "GTA IV/Diagnostics",
+                      "Frame interval threshold in ms for recent-16 hitch diagnostics (0 = off)")
+    .range(0.0, 1000.0);
+REXCVAR_DEFINE_BOOL(gta4_native_hitch_log, false, "GTA IV/Diagnostics",
+                    "Log frame hitches and recent 16-hitch summaries when frames exceed threshold");
 
 REXCVAR_DEFINE_BOOL(gta4_trace_artificial_lights, false, "GTA IV/Diagnostics",
                     "Emit bounded pipeline, coverage, depth, stencil, target, and deferred-input "
@@ -4280,6 +4298,10 @@ void Gta4NativeGraphicsSystem::InitializeShaderStorage(const std::filesystem::pa
   }
   native_pipeline_cache_root_ = cache_root;
   native_pipeline_cache_title_id_ = title_id;
+  if (REXCVAR_GET(gta4_native_converted_texture_disk_cache)) {
+    std::atomic_store(&decoded_block_cache_,
+                      std::make_shared<DecodedBlockCache>(cache_root / "lr-decoded"));
+  }
 }
 
 uint64_t Gta4NativeGraphicsSystem::HashFixedFunctionState(
@@ -6008,7 +6030,44 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
       } else {
       payload.resize(payload_offset + static_cast<size_t>(subresource_payload_size), uint8_t{});
       uint8_t* destination = payload.data() + payload_offset;
-      for (uint32_t block_z = 0; block_z < mip_depth; ++block_z) {
+      std::shared_ptr<DecodedBlockCache> disk;
+      DecodedBlockCache::Key key{};
+      std::span<const uint8_t> original;
+      bool from_disk = false;
+      const std::span<uint8_t> converted(destination, size_t(subresource_payload_size));
+      if (!gpu_detile && convert_block_to_pixels && !virtual_handle && !vector_font_candidate &&
+          !stock_font_shape && !localized_font1_shape && !localized_font3_shape &&
+          !is_3d && subresource_count == 1 && !mip && !packed_offset_x && !packed_offset_y &&
+          converted.size() >= 128 * 1024 && converted.size() <= DecodedBlockCache::kMaxBytes &&
+          REXCVAR_GET(gta4_native_converted_texture_disk_cache)) {
+        // Restrict hashing to a known, fully backed source span. For tiled
+        // textures include complete 32x32 macro tiles, including pitch padding.
+        const uint64_t pitch = guest_extent.block_pitch_h;
+        const uint64_t rows = copy_block_height;
+        const uint64_t blocks = info.is_tiled
+            ? ((pitch + 31) & ~31ull) * ((rows + 31) & ~31ull)
+            : (rows - 1) * pitch + copy_block_width;
+        const uint64_t length = blocks * guest_bytes_per_block;
+        if (rows && copy_block_width && copy_block_width <= pitch && length &&
+            length <= level_layout.array_slice_stride_bytes && length <= DecodedBlockCache::kMaxBytes &&
+            uint64_t(mip_address) + length <= 0x20000000ull) {
+          disk = std::atomic_load(&decoded_block_cache_);
+          if (disk) {
+            original = {layer_source, size_t(length)};
+            key = DecodedBlockCache::Identify(original, {uint32_t(info.format), uint32_t(info.endianness),
+                uint32_t(info.is_tiled), uint32_t(pitch), copy_block_width, copy_block_height,
+                host_extent.block_pitch_h, host_extent.block_height, host_bytes_per_block,
+                uint32_t(decode_dxt1_16bit)});
+            from_disk = disk->Load(key, converted);
+            const auto requests = disk->requests.load();
+            if (requests == 1 || !(requests % 128)) {
+              REXLOG_INFO("gta4-native: decoded cache requests={} hits={} writes={}",
+                          requests, disk->hits.load(), disk->writes.load());
+            }
+          }
+        }
+      }
+      for (uint32_t block_z = 0; !from_disk && block_z < mip_depth; ++block_z) {
         for (uint32_t block_y = 0; block_y < copy_block_height; ++block_y) {
           for (uint32_t block_x = 0; block_x < copy_block_width; ++block_x) {
             const uint32_t source_x = packed_offset_x + block_x;
@@ -6089,6 +6148,9 @@ Gta4NativeGraphicsSystem::CaptureTextureResourceUncached(
             }
           }
         }
+      }
+      if (disk && !from_disk && XXH3_64bits(original.data(), original.size()) == key.source) {
+        disk->Store(key, converted);
       }
       }  // cpu_convert
 
@@ -8337,7 +8399,7 @@ VkFormat Gta4NativeGraphicsSystem::GetDefaultVertexFormat(NativeVertexNumericTyp
   return VK_FORMAT_UNDEFINED;
 }
 
-void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& command) {
+void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& command, bool preload) {
   static_assert(uint32_t(ShaderStage::kPixel) == kShaderOverrideStagePixel);
   static_assert(uint32_t(ShaderStage::kVertex) == kShaderOverrideStageVertex);
 
@@ -8923,12 +8985,14 @@ void Gta4NativeGraphicsSystem::RegisterShader(const RegisterShaderCommand& comma
     shader = resource.get();
     shader_resources_.push_back(std::move(resource));
     resources_by_hash.emplace(command.hash, shader);
+    if (native_pipeline_compiler_) {
+      native_pipeline_compiler_->shader_generation.fetch_add(1, std::memory_order_relaxed);
+    }
   }
 
+  // At startup only populate the hash lookup. Guest handles are bound later.
+  if (preload) return;
   shader_handles_[command.shader] = shader;
-  if (native_pipeline_compiler_) {
-    native_pipeline_compiler_->shader_generation.fetch_add(1, std::memory_order_relaxed);
-  }
   ReplayNativePipelineRecipes();
   ++shader_registration_count_;
   if (shader_registration_count_ <= 16 || !(shader_registration_count_ % 256)) {
@@ -13098,8 +13162,51 @@ void Gta4NativeGraphicsSystem::AnalyzeCompletedNativeGpuProfile(
     if(native_gpu_profile_state_.completed_details[slot])
       REXLOG_ERROR("gta4-native-perf: detail completion slot occupied slot={}",slot);
     native_gpu_profile_state_.completed_details[slot] = std::move(frame.detail);
+    const performance::FrameSample& completed_sample = frame.sample_builder.Finish();
+    const double hitch_threshold_ms = REXCVAR_GET(gta4_native_hitch_threshold_ms);
+    if (hitch_threshold_ms > 0.0 && frame.cpu_frame_interval_ticks > 0) {
+      const double host_freq = double(rex::chrono::Clock::QueryHostTickFrequency());
+      if (host_freq > 0.0) {
+        const double ms_per_tick = 1000.0 / host_freq;
+        const double interval_ms = double(frame.cpu_frame_interval_ticks) * ms_per_tick;
+        if (interval_ms >= hitch_threshold_ms) {
+          FrameHitchRecord rec{};
+          rec.frame = frame.frame;
+          rec.interval_ms = interval_ms;
+          rec.gpu_ms =
+              double(completed_sample.gpu_ticks[size_t(performance::GpuRange::kFrame)]) *
+              double(native_gpu_profile_state_.timestamp_period_ns) / 1000000.0;
+          rec.texture_prepare_ms = double(frame.cpu_texture_prepare_ticks) * ms_per_tick;
+          rec.record_ms = double(frame.cpu_record_ticks) * ms_per_tick;
+          rec.submit_ms = double(frame.cpu_submit_ticks) * ms_per_tick;
+          rec.publish_ms = double(frame.cpu_publish_ticks) * ms_per_tick;
+          rec.pipeline_compile_ms =
+              double(completed_sample.cpu_ticks[size_t(performance::CpuRange::kPipelineCompileJobs)]) *
+              ms_per_tick;
+          rec.pipeline_wait_ms =
+              double(completed_sample.cpu_ticks[size_t(performance::CpuRange::kPipelineWait)]) *
+              ms_per_tick;
+          rec.pipeline_creates = uint32_t(
+              completed_sample.counters[size_t(performance::Counter::kPipelineCreates)]);
+          if (native_hitch_ring_.Record(rec, hitch_threshold_ms) &&
+              REXCVAR_GET(gta4_native_hitch_log)) {
+            const uint64_t total = native_hitch_ring_.TotalCount();
+            if (total <= 8 || (total % 4) == 0) {
+              REXLOG_WARN(
+                  "gta4-native-hitch: #{} frame={} interval={:.1f}ms gpu={:.1f}ms tex={:.1f}ms "
+                  "rec={:.1f}ms sub={:.1f}ms pub={:.1f}ms pso_new={} pso_wait={:.1f}ms "
+                  "pso_bg={:.1f}ms max={:.1f}ms",
+                  total, rec.frame, rec.interval_ms, rec.gpu_ms, rec.texture_prepare_ms,
+                  rec.record_ms, rec.submit_ms, rec.publish_ms, rec.pipeline_creates,
+                  rec.pipeline_wait_ms, rec.pipeline_compile_ms,
+                  native_hitch_ring_.MaxIntervalMs());
+            }
+          }
+        }
+      }
+    }
     if (!native_gpu_profile_state_.completed_samples.Complete(slot, frame.capture_sequence, true,
-                                                              frame.sample_builder.Finish())) {
+                                                              completed_sample)) {
       REXLOG_ERROR("gta4-native-perf: failed to queue completed sample for slot {}", slot);
     }
     attribution::NativeCompletedAttributionFrame completed{};
@@ -17186,9 +17293,38 @@ bool Gta4NativeGraphicsSystem::InitializeNativeRendererObjects() {
   native_pipeline_compiler_ = std::make_unique<NativePipelineCompilerState>();
   native_pipeline_compiler_->writer = std::make_unique<NativePipelineCompilerState::Writer>(1);
   native_pipeline_compiler_->checkpoint_tick.store(rex::chrono::Clock::QueryHostTickCount());
+  const size_t compile_threads =
+      std::clamp<size_t>(REXCVAR_GET(gta4_native_pipeline_compile_threads), 1, 5);
   native_pipeline_compiler_->compiler = std::make_unique<NativePipelineCompilerState::Compiler>(
-      64, [this] { ScheduleNativePipelineCheckpoint(); });
+      64, [this] { ScheduleNativePipelineCheckpoint(); }, compile_threads);
+  if (compile_threads > 1) {
+    REXLOG_INFO("gta4-native: background pipeline compiler workers={}", compile_threads);
+  }
   LoadNativePipelineRecipes();
+  if (REXCVAR_GET(gta4_native_startup_prewarm) && REXCVAR_GET(gta4_native_pipeline_prewarm) &&
+      !native_pipeline_compiler_->replay.empty()) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    StartupShaderPlan plan;
+    for (const auto& record : native_pipeline_compiler_->replay) {
+      plan.Add(record.key.vertex_shader_hash, record.key.pixel_shader_hash);
+    }
+    const auto shaders = plan.Select(128);
+    size_t attempted = 0;
+    for (const auto& [pixel, hash] : shaders) {
+      // Soft budget: do not block waiting for the driver's pipeline queue.
+      if (Clock::now() - start >= std::chrono::seconds(1)) break;
+      RegisterShaderCommand command{};
+      command.stage = pixel ? ShaderStage::kPixel : ShaderStage::kVertex;
+      command.hash = hash;
+      RegisterShader(command, true);
+      if (++attempted % 16 == 0) ReplayNativePipelineRecipes();
+    }
+    REXLOG_INFO("gta4-native: startup prewarm attempted={}/{} elapsed_ms={} remaining_recipes={}",
+                attempted, shaders.size(),
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count(),
+                native_pipeline_compiler_->replay.size());
+  }
   ReplayNativePipelineRecipes();
   return true;
 }
@@ -28136,6 +28272,13 @@ bool Gta4NativeGraphicsSystem::RecordResolve(VkCommandBuffer command_buffer,
                     submitted_frame, source_write_serial, destination->is_reflection));
     }
   };
+  if (destination->is_reflection && resolve.destination_slice_or_face == 0 &&
+      resolve.destination_level >= destination->mip_levels &&
+      resolve.destination_level < destination->guest_mip_levels) {
+    log_result("skip", "downscaled-reflection-tail-mip");
+    RecordResolveClears(command_buffer, command, resolve, submitted_frame);
+    return true;
+  }
   if (resolve.destination_level >= destination->mip_levels ||
       resolve.destination_slice_or_face != 0) {
     REXLOG_ERROR("gta4-native: unsupported resolve destination level {} slice {}",
@@ -38484,6 +38627,19 @@ void Gta4NativeGraphicsSystem::Shutdown() {
     }
   }
   ShutdownDeferredDiagnosticWorker();
+  std::atomic_store(&decoded_block_cache_, std::shared_ptr<DecodedBlockCache>{});
+  if (REXCVAR_GET(gta4_native_hitch_log) && native_hitch_ring_.TotalCount() > 0) {
+    const auto recent = native_hitch_ring_.SnapshotChronological();
+    REXLOG_INFO("gta4-native-hitch: summary total={} recent={} max={:.1f}ms",
+                native_hitch_ring_.TotalCount(), recent.size(),
+                native_hitch_ring_.MaxIntervalMs());
+    for (const auto& rec : recent) {
+      REXLOG_INFO("gta4-native-hitch:   frame={} interval={:.1f}ms gpu={:.1f}ms tex={:.1f}ms "
+                  "pso_new={} pso_wait={:.1f}ms",
+                  rec.frame, rec.interval_ms, rec.gpu_ms, rec.texture_prepare_ms,
+                  rec.pipeline_creates, rec.pipeline_wait_ms);
+    }
+  }
 
   {
     std::lock_guard lock(temporal_provider_mutex_);

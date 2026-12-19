@@ -24,6 +24,12 @@ class ContextTouchOverlay;
 class UserMusicPlayer;
 }
 
+namespace gta4::ui {
+class ZhTextOverlayDialog;
+}
+
+struct ImFont;
+
 #ifndef GTA4_RECOMP_ASSET_XEX
 #error "GTA4_RECOMP_ASSET_XEX must point to the preserved GTA IV XEX"
 #endif
@@ -45,6 +51,7 @@ class GTA4App final : public rex::ReXApp {
       const rex::PathConfig& defaults, std::function<void(rex::PathConfig)> resume) override;
 
   void OnPostSetup() override;
+  void OnConfigureFonts(ImFontAtlas* atlas) override;
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override;
   bool RequiresSynchronizedInitialThreadResume() const override;
   void OnShutdown() override;
@@ -104,4 +111,6 @@ class GTA4App final : public rex::ReXApp {
   std::unique_ptr<gta4::input::UserMusicPlayer> user_music_player_;
   std::unique_ptr<gta4::input::TextChatDialog> text_chat_dialog_;
   std::unique_ptr<gta4::input::ContextTouchOverlay> context_touch_overlay_;
+  std::unique_ptr<gta4::ui::ZhTextOverlayDialog> zh_text_overlay_;
+  ImFont* zh_latin_font_ = nullptr;
 };

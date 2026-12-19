@@ -10,8 +10,11 @@
  */
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/input/flags.h>
 #include <rex/input/absolute_pointer.h>
@@ -33,9 +36,65 @@ REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput
     .allowed({"sdl", "xinput"});
 
 REXCVAR_DEFINE_BOOL(guide_button, false, "Input", "Enable guide button pass-through");
+REXCVAR_DEFINE_BOOL(input_controller_vibration, true, "Input",
+                    "Enable controller dual-motor vibration");
+REXCVAR_DEFINE_BOOL(android_phone_vibration, false, "Input",
+                    "Use the Android phone vibrator for game rumble feedback");
 namespace rex::input {
 
 namespace {
+
+std::atomic<PhoneVibrationCallback> g_phone_vibration_callback{nullptr};
+
+void DispatchPhoneVibration(uint16_t left_motor, uint16_t right_motor, bool force_stop = false) {
+  static std::mutex s_vib_mutex;
+  static uint16_t s_last_left = 0;
+  static uint16_t s_last_right = 0;
+  static bool s_active = false;
+  static std::chrono::steady_clock::time_point s_last_sent{};
+
+  const PhoneVibrationCallback cb = g_phone_vibration_callback.load(std::memory_order_acquire);
+  if (!cb) {
+    return;
+  }
+
+  const bool enabled = !force_stop && REXCVAR_GET(android_phone_vibration);
+  const uint16_t target_left = enabled ? left_motor : 0;
+  const uint16_t target_right = enabled ? right_motor : 0;
+  const bool want_active = target_left != 0 || target_right != 0;
+  const auto now = std::chrono::steady_clock::now();
+
+  bool should_send = false;
+  {
+    std::lock_guard lock(s_vib_mutex);
+    if (!want_active) {
+      if (s_active) {
+        s_active = false;
+        s_last_left = 0;
+        s_last_right = 0;
+        s_last_sent = now;
+        should_send = true;
+      }
+    } else {
+      const auto elapsed_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(now - s_last_sent).count();
+      const int dl = std::abs(int(target_left) - int(s_last_left));
+      const int dr = std::abs(int(target_right) - int(s_last_right));
+      // Edge transitions are sent immediately; continuous rumble is throttled and
+      // refreshed before Android's 180 ms one-shot vibration effect expires.
+      if (!s_active || (elapsed_ms >= 80 && (dl >= 2048 || dr >= 2048)) || elapsed_ms >= 130) {
+        s_active = true;
+        s_last_left = target_left;
+        s_last_right = target_right;
+        s_last_sent = now;
+        should_send = true;
+      }
+    }
+  }
+  if (should_send) {
+    cb(target_left, target_right);
+  }
+}
 
 bool GamepadStatesEqual(const X_INPUT_GAMEPAD& lhs, const X_INPUT_GAMEPAD& rhs) {
   return lhs.buttons == rhs.buttons && lhs.left_trigger == rhs.left_trigger &&
@@ -76,6 +135,7 @@ X_STATUS InputSystem::Setup() {
 }
 
 void InputSystem::Shutdown() {
+  DispatchPhoneVibration(0, 0, true);
   drivers_.clear();
 }
 
@@ -122,6 +182,12 @@ X_RESULT InputSystem::GetCapabilities(uint32_t user_index, uint32_t flags,
       out_caps->gamepad.buttons = 0xFFFF;
       out_caps->gamepad.left_trigger = 255;
       out_caps->gamepad.right_trigger = 255;
+      if (REXCVAR_GET(android_phone_vibration)) {
+        out_caps->flags =
+            static_cast<uint16_t>(out_caps->flags.get() | X_INPUT_CAPS_FFB_SUPPORTED);
+        out_caps->vibration.left_motor_speed = 65535;
+        out_caps->vibration.right_motor_speed = 65535;
+      }
     }
     return X_ERROR_SUCCESS;
   }
@@ -300,15 +366,27 @@ bool InputSystem::TryGetLastState(uint32_t user_index, X_INPUT_STATE* out_state)
 X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration) {
   SCOPE_profile_cpu_f("hid");
 
+  bool driver_succeeded = false;
   X_RESULT first_failure = X_ERROR_DEVICE_NOT_CONNECTED;
   for (auto& driver : drivers_) {
     X_RESULT result = driver->SetState(user_index, vibration);
     if (result == X_ERROR_SUCCESS) {
-      return result;
+      driver_succeeded = true;
+      break;
     }
     if (result != X_ERROR_DEVICE_NOT_CONNECTED && first_failure == X_ERROR_DEVICE_NOT_CONNECTED) {
       first_failure = result;
     }
+  }
+  if (user_index == 0 && vibration) {
+    DispatchPhoneVibration(vibration->left_motor_speed, vibration->right_motor_speed);
+  }
+  if (driver_succeeded) {
+    return X_ERROR_SUCCESS;
+  }
+  if (user_index == 0 && REXCVAR_GET(android_phone_vibration) &&
+      g_phone_vibration_callback.load(std::memory_order_acquire)) {
+    return X_ERROR_SUCCESS;
   }
   return first_failure;
 }
@@ -347,6 +425,10 @@ bool InputSystem::TryGetMotionState(uint32_t user_index, MotionState* out_state)
   }
   *out_state = {};
   return false;
+}
+
+void SetPhoneVibrationCallback(PhoneVibrationCallback callback) {
+  g_phone_vibration_callback.store(callback, std::memory_order_release);
 }
 
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {

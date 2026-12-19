@@ -21,11 +21,17 @@ struct Placement {
   float x = 0.0f;
   float y = 0.0f;
   float radius = 0.0f;
+  float opacity_scale = 1.0f;
 };
 
 std::mutex g_mutex;
 ContextTouchPreferences g_preferences;
 std::vector<Placement> g_placements;
+struct EditSnapshot {
+  ContextTouchPreferences preferences;
+  std::vector<Placement> placements;
+};
+std::vector<EditSnapshot> g_undo, g_redo;
 std::filesystem::path g_path;
 std::atomic<bool> g_editor{false};
 bool g_dirty = false;
@@ -41,6 +47,7 @@ ContextTouchPreferences Sanitize(ContextTouchPreferences p) {
   p.aim_sensitivity = Bounded(p.aim_sensitivity, 0.05f, 1.5f, 0.35f);
   p.vehicle_sensitivity = Bounded(p.vehicle_sensitivity, 0.1f, 3.0f, 1.0f);
   p.flight_sensitivity = Bounded(p.flight_sensitivity, 0.1f, 3.0f, 1.0f);
+  if (!p.floating_stick) p.invisible_stick = false;
   return p;
 }
 
@@ -72,6 +79,7 @@ void Place(ContextTouchControl& c, const ContextTouchViewport& v, const Placemen
   c.maximum_x = c.center_x + c.radius;
   c.minimum_y = c.center_y - c.radius;
   c.maximum_y = c.center_y + c.radius;
+  c.opacity_scale = Bounded(p.opacity_scale, 0.25f, 1.0f, 1.0f);
 }
 
 bool Overlaps(const ContextTouchControl& a, const ContextTouchControl& b) {
@@ -92,6 +100,8 @@ void ConfigureContextTouchSettings(const std::filesystem::path& path) noexcept {
     g_path = path;
     g_preferences = {};
     g_placements.clear();
+    g_undo.clear();
+    g_redo.clear();
     g_dirty = false;
     std::ifstream file(path);
     std::string magic;
@@ -107,12 +117,21 @@ void ConfigureContextTouchSettings(const std::filesystem::path& path) noexcept {
         ContextTouchPreferences p;
         if (row >> p.button_scale >> p.opacity >> p.camera_sensitivity >> p.aim_sensitivity >>
             p.vehicle_sensitivity >> p.flight_sensitivity >> p.left_handed >> p.floating_stick >>
-            p.invert_camera_y >> p.haptics) g_preferences = Sanitize(p);
+            p.invert_camera_y >> p.haptics) {
+          if (row >> p.invisible_stick) {
+            row >> p.aim_lock;
+          }
+          g_preferences = Sanitize(p);
+        }
       } else if (kind == "placement") {
         Placement p;
         unsigned mode = 0, action = 0;
         if (!(row >> mode >> action >> p.portrait >> p.left_handed >> p.large_screen >>
               p.x >> p.y >> p.radius)) continue;
+        float opacity_scale = 1.0f;
+        if (row >> opacity_scale) {
+          p.opacity_scale = Bounded(opacity_scale, 0.25f, 1.0f, 1.0f);
+        }
         if (mode > static_cast<unsigned>(ContextTouchMode::kMap) ||
             action >= static_cast<unsigned>(TouchAction::kCount)) continue;
         p.mode = static_cast<ContextTouchMode>(mode);
@@ -152,12 +171,13 @@ bool FlushContextTouchSettings() noexcept {
     file << std::setprecision(9) << "liberty-touch 1\npreferences " << p.button_scale << ' '
          << p.opacity << ' ' << p.camera_sensitivity << ' ' << p.aim_sensitivity << ' '
          << p.vehicle_sensitivity << ' ' << p.flight_sensitivity << ' ' << p.left_handed << ' '
-         << p.floating_stick << ' ' << p.invert_camera_y << ' ' << p.haptics << '\n';
+         << p.floating_stick << ' ' << p.invert_camera_y << ' ' << p.haptics << ' '
+         << p.invisible_stick << ' ' << p.aim_lock << '\n';
     for (const auto& item : g_placements) {
       file << "placement " << static_cast<unsigned>(item.mode) << ' '
            << static_cast<unsigned>(item.action) << ' ' << item.portrait << ' '
            << item.left_handed << ' ' << item.large_screen << ' ' << item.x << ' ' << item.y
-           << ' ' << item.radius << '\n';
+           << ' ' << item.radius << ' ' << item.opacity_scale << '\n';
     }
     file.close();
     if (!file) return false;
@@ -185,7 +205,9 @@ void ApplyContextTouchSavedLayout(ContextTouchLayout& layout) noexcept {
   for (size_t index = 0; index < layout.control_count; ++index) {
     auto& control = layout.controls[index];
     if (control.kind == ContextTouchControlKind::kLookSurface ||
-        control.kind == ContextTouchControlKind::kUtility) continue;
+        control.kind == ContextTouchControlKind::kUtility ||
+        (layout.phone_visible && control.action >= TouchAction::kPhoneUp &&
+         control.action <= TouchAction::kPhoneBack)) continue;
     for (const auto& placement : g_placements) {
       if (placement.action != control.action || !SameProfile(placement, layout)) continue;
       auto candidate = control;
@@ -227,6 +249,7 @@ bool SetContextTouchPlacement(const ContextTouchLayout& layout, TouchAction acti
     }
     for (auto& existing : g_placements) {
       if (existing.action == action && SameProfile(existing, layout)) {
+        p.opacity_scale = existing.opacity_scale;
         existing = p;
         g_dirty = true;
         return true;
@@ -241,23 +264,100 @@ bool SetContextTouchPlacement(const ContextTouchLayout& layout, TouchAction acti
   }
 }
 
+bool CycleContextTouchButtonOpacity(const ContextTouchLayout& layout, TouchAction action) noexcept {
+  try {
+    const auto& v = layout.viewport;
+    if (action <= TouchAction::kNone || action >= TouchAction::kCount ||
+        v.safe_width <= 0.0f || v.safe_height <= 0.0f) return false;
+    std::lock_guard lock(g_mutex);
+    const auto next_opacity = [](float current) {
+      if (current > 0.85f) return 0.75f;
+      if (current > 0.60f) return 0.50f;
+      if (current > 0.35f) return 0.25f;
+      return 1.0f;
+    };
+    for (auto& existing : g_placements) {
+      if (existing.action == action && SameProfile(existing, layout)) {
+        existing.opacity_scale = next_opacity(existing.opacity_scale);
+        g_dirty = true;
+        return true;
+      }
+    }
+    const ContextTouchControl* original = nullptr;
+    for (size_t i = 0; i < layout.control_count; ++i) {
+      if (layout.controls[i].action == action) original = &layout.controls[i];
+    }
+    if (!original || original->kind == ContextTouchControlKind::kLookSurface ||
+        original->kind == ContextTouchControlKind::kUtility) return false;
+    Placement p{.mode = layout.mode, .action = action,
+                .portrait = v.safe_height > v.safe_width,
+                .left_handed = g_preferences.left_handed,
+                .large_screen = std::min(v.safe_width, v.safe_height) >= 600.0f,
+                .x = (original->center_x - v.safe_x) / v.safe_width,
+                .y = (original->center_y - v.safe_y) / v.safe_height,
+                .radius = original->radius / std::min(v.safe_width, v.safe_height),
+                .opacity_scale = next_opacity(original->opacity_scale)};
+    if (!ValidPlacement(p) || g_placements.size() >= 1024) return false;
+    g_placements.push_back(p);
+    g_dirty = true;
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
+
 void RestoreContextTouchLayout(const ContextTouchLayout& layout) noexcept {
   std::lock_guard lock(g_mutex);
   std::erase_if(g_placements, [&](const Placement& p) { return SameProfile(p, layout); });
   g_dirty = true;
 }
 
-void HandleContextTouchEditorAction(TouchAction action, const ContextTouchLayout& layout) noexcept {
+void ClearContextTouchHistory() noexcept {
+  std::lock_guard lock(g_mutex);
+  g_undo.clear();
+  g_redo.clear();
+}
+
+void BeginContextTouchEdit() noexcept {
+  // Record one checkpoint for a drag or pinch, not one for every pointer move.
+  std::lock_guard lock(g_mutex);
+  if (g_undo.size() == 32) g_undo.erase(g_undo.begin());
+  g_undo.push_back({g_preferences, g_placements});
+  g_redo.clear();
+}
+
+void HandleContextTouchEditorAction(TouchAction action, const ContextTouchLayout& layout,
+                                    TouchAction selected) noexcept {
   if (action == TouchAction::kSettings) { SetContextTouchEditorOpen(true); return; }
-  if (action == TouchAction::kEditDone) { SetContextTouchEditorOpen(false); return; }
+  if (action == TouchAction::kEditDone) {
+    ClearContextTouchHistory();
+    SetContextTouchEditorOpen(false);
+    return;
+  }
+  if (action == TouchAction::kEditUndo || action == TouchAction::kEditRedo) {
+    std::lock_guard lock(g_mutex);
+    auto& from = action == TouchAction::kEditUndo ? g_undo : g_redo;
+    auto& to = action == TouchAction::kEditUndo ? g_redo : g_undo;
+    if (from.empty()) return;
+    to.push_back({g_preferences, std::move(g_placements)});
+    g_preferences = from.back().preferences;
+    g_placements = std::move(from.back().placements);
+    from.pop_back();
+    g_dirty = true;
+    return;
+  }
+  BeginContextTouchEdit();
   if (action == TouchAction::kEditReset) { RestoreContextTouchLayout(layout); return; }
+  if (action == TouchAction::kEditOpacity && selected != TouchAction::kNone) {
+    if (CycleContextTouchButtonOpacity(layout, selected)) return;
+  }
   auto p = GetContextTouchPreferences();
   switch (action) {
     case TouchAction::kEditSmaller: p.button_scale -= 0.1f; break;
     case TouchAction::kEditLarger: p.button_scale += 0.1f; break;
     case TouchAction::kEditOpacity: p.opacity = p.opacity >= 0.95f ? 0.3f : p.opacity + 0.15f; break;
     case TouchAction::kEditHandedness: p.left_handed = !p.left_handed; break;
-    case TouchAction::kEditFloating: p.floating_stick = !p.floating_stick; break;
+    case TouchAction::kEditFloating: p.SetStickMode((p.StickMode() + 1) % 3); break;
     case TouchAction::kEditCameraSpeed:
       p.camera_sensitivity = p.camera_sensitivity >= 2.0f ? 0.5f : p.camera_sensitivity + 0.25f;
       break;

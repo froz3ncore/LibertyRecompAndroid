@@ -9,6 +9,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <rex/cvar.h>
 #include <rex/diagnostics/policy.h>
@@ -248,22 +249,228 @@ void DrawHud(PPCContext& ctx, uint8_t* base, GuestFunction original) {
   else
     original(ctx, base);
 }
-uint32_t FontState(PPCContext& ctx, uint8_t* base) {
+bool ResolveFontChannel(const PPCContext& ctx,
+                        uint8_t* base,
+                        uint32_t* out_channel) {
   if (!Span(base, kFontStateIndex, 4))
-    return 0;
+    return false;
   uint32_t channel = Read(base, kFontStateIndex);
   if (channel == UINT32_MAX) {
     if (!Span(base, ctx.r13.u32, 4))
-      return 0;
+      return false;
     const uint32_t tls = Read(base, ctx.r13.u32);
     if (tls > UINT32_MAX - 8 || !Span(base, tls + 8, 4))
-      return 0;
+      return false;
     channel = (Read(base, tls + 8) >> 2) & 1;
   }
   if (channel > 1)
+    return false;
+  if (out_channel)
+    *out_channel = channel;
+  return true;
+}
+uint32_t FontState(PPCContext& ctx, uint8_t* base) {
+  uint32_t channel = 0;
+  if (!ResolveFontChannel(ctx, base, &channel))
     return 0;
   const uint32_t address = kFontStates + channel * 68;
   return Span(base, address, 68, true) ? address : 0;
+}
+
+constexpr uint32_t kFontBatchCursors = 0x82B98CB8;
+constexpr uint32_t kFontBatchBase0 = 0x82B98CC0;
+constexpr uint32_t kFontBatchStride = 512;
+constexpr uint32_t kFontBatchMaxBytes = 4096;
+
+struct BatchClipSpan {
+  uint32_t start_off = 0;
+  uint32_t end_off = 0;
+  float y0 = 0.0f;
+  float y1 = 1.0f;
+};
+
+struct ChannelBatchSpans {
+  std::vector<BatchClipSpan> spans;
+  uint64_t reset_gen = 0;
+};
+
+struct PendingDcEntry {
+  uint64_t seq = 0;
+  std::vector<BatchClipSpan> spans;
+};
+
+struct PendingDcRef {
+  uint32_t dc_ptr = 0;
+  uint64_t seq = 0;
+};
+
+constexpr size_t kMaxPendingDcSpans = 2048;
+
+std::mutex font_batch_mutex;
+std::array<ChannelBatchSpans, 2> font_channel_spans;
+std::unordered_map<uint32_t, PendingDcEntry> pending_dc_spans;
+std::deque<PendingDcRef> pending_dc_order;
+uint64_t pending_dc_seq = 0;
+thread_local const std::vector<BatchClipSpan>* active_batch_spans = nullptr;
+thread_local bool menu_body_clip_override = false;
+
+bool ChannelForBatchBase(uint32_t addr, uint32_t* out_channel) {
+  for (uint32_t ch = 0; ch < 2; ++ch) {
+    if (addr == kFontBatchBase0 + ch * kFontBatchStride) {
+      if (out_channel)
+        *out_channel = ch;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ReadBatchChannelAndCursor(const PPCContext& ctx,
+                               uint8_t* base,
+                               uint32_t* out_channel,
+                               uint32_t* out_offset) {
+  uint32_t channel = 0;
+  if (!ResolveFontChannel(ctx, base, &channel))
+    return false;
+  const uint32_t cursor_addr = kFontBatchCursors + channel * 4u;
+  if (!Span(base, cursor_addr, 4))
+    return false;
+  const uint32_t cursor = Read(base, cursor_addr);
+  const uint32_t batch_base = kFontBatchBase0 + channel * kFontBatchStride;
+  if (cursor < batch_base || cursor - batch_base > kFontBatchMaxBytes)
+    return false;
+  if (out_channel)
+    *out_channel = channel;
+  if (out_offset)
+    *out_offset = cursor - batch_base;
+  return true;
+}
+
+void PruneStaleChannelSpansLocked(ChannelBatchSpans& st, uint32_t cursor_off) {
+  while (!st.spans.empty() && st.spans.back().start_off >= cursor_off)
+    st.spans.pop_back();
+  if (!st.spans.empty() && st.spans.back().end_off > cursor_off)
+    st.spans.back().end_off = cursor_off;
+}
+
+class FontBatchAuthorScope {
+ public:
+  FontBatchAuthorScope(const PPCContext& ctx, uint8_t* base) : ctx_(ctx), base_(base) {
+    has_clip_ = gta4::aspect::MenuBodyClipY(base, &y0_, &y1_, /*include_override=*/true);
+    if (!ReadBatchChannelAndCursor(ctx, base, &channel_, &start_off_))
+      return;
+    valid_cursor_ = true;
+    std::lock_guard lock(font_batch_mutex);
+    auto& st = font_channel_spans[channel_];
+    PruneStaleChannelSpansLocked(st, start_off_);
+    gen_before_ = st.reset_gen;
+  }
+
+  ~FontBatchAuthorScope() {
+    if (!has_clip_ || !valid_cursor_)
+      return;
+    uint32_t after_ch = 0;
+    uint32_t end_off = 0;
+    if (!ReadBatchChannelAndCursor(ctx_, base_, &after_ch, &end_off) ||
+        after_ch != channel_) {
+      return;
+    }
+    std::lock_guard lock(font_batch_mutex);
+    auto& st = font_channel_spans[channel_];
+    const uint32_t eff_start =
+        (st.reset_gen != gen_before_ || end_off < start_off_) ? 0 : start_off_;
+    if (end_off <= eff_start)
+      return;
+    if (!st.spans.empty()) {
+      auto& back = st.spans.back();
+      if (back.y0 == y0_ && back.y1 == y1_ && eff_start <= back.end_off) {
+        if (end_off > back.end_off)
+          back.end_off = end_off;
+        return;
+      }
+    }
+    st.spans.push_back(BatchClipSpan{eff_start, end_off, y0_, y1_});
+  }
+
+  FontBatchAuthorScope(const FontBatchAuthorScope&) = delete;
+  FontBatchAuthorScope& operator=(const FontBatchAuthorScope&) = delete;
+
+ private:
+  const PPCContext& ctx_;
+  uint8_t* base_ = nullptr;
+  float y0_ = 0.0f;
+  float y1_ = 1.0f;
+  uint32_t channel_ = 0;
+  uint32_t start_off_ = 0;
+  uint64_t gen_before_ = 0;
+  bool has_clip_ = false;
+  bool valid_cursor_ = false;
+};
+
+class ActiveBatchClipScope {
+ public:
+  enum Kind { kFlush, kDc };
+
+  ActiveBatchClipScope(uint32_t key, Kind kind)
+      : previous_(active_batch_spans) {
+    if (kind == kFlush) {
+      uint32_t ch = 0;
+      if (!ChannelForBatchBase(key, &ch))
+        return;
+      std::lock_guard lock(font_batch_mutex);
+      spans_.swap(font_channel_spans[ch].spans);
+      ++font_channel_spans[ch].reset_gen;
+    } else if (key != 0) {
+      std::lock_guard lock(font_batch_mutex);
+      auto it = pending_dc_spans.find(key);
+      if (it != pending_dc_spans.end()) {
+        spans_.swap(it->second.spans);
+        pending_dc_spans.erase(it);
+      }
+    }
+    active_ = true;
+    active_batch_spans = spans_.empty() ? nullptr : &spans_;
+  }
+
+  ~ActiveBatchClipScope() {
+    if (active_)
+      active_batch_spans = previous_;
+  }
+
+  ActiveBatchClipScope(const ActiveBatchClipScope&) = delete;
+  ActiveBatchClipScope& operator=(const ActiveBatchClipScope&) = delete;
+
+ private:
+  std::vector<BatchClipSpan> spans_;
+  const std::vector<BatchClipSpan>* previous_ = nullptr;
+  bool active_ = false;
+};
+
+void HandOffBatchSpansToDc(uint32_t dc_ptr, uint32_t start, uint32_t end) {
+  uint32_t ch = 0;
+  if (!ChannelForBatchBase(start, &ch))
+    return;
+  std::lock_guard lock(font_batch_mutex);
+  std::vector<BatchClipSpan> taken;
+  taken.swap(font_channel_spans[ch].spans);
+  ++font_channel_spans[ch].reset_gen;
+  if (!dc_ptr)
+    return;
+  if (end > start && !taken.empty()) {
+    const uint64_t seq = ++pending_dc_seq;
+    pending_dc_spans[dc_ptr] = PendingDcEntry{seq, std::move(taken)};
+    pending_dc_order.push_back(PendingDcRef{dc_ptr, seq});
+    while (pending_dc_order.size() > kMaxPendingDcSpans) {
+      const PendingDcRef old = pending_dc_order.front();
+      pending_dc_order.pop_front();
+      auto old_it = pending_dc_spans.find(old.dc_ptr);
+      if (old_it != pending_dc_spans.end() && old_it->second.seq == old.seq) {
+        pending_dc_spans.erase(old_it);
+      }
+    }
+  } else {
+    pending_dc_spans.erase(dc_ptr);
+  }
 }
 }  // namespace
 
@@ -306,10 +513,7 @@ UiContext CurrentUi(uint8_t* base) {
     return {};
   return {Layout(state.output), state.render, UiRole::kComponent, true, state.generation};
 }
-UiContext MenuBodyUi(uint8_t* base) {
-  // Nested list, slider and hitbox passes must not compute different snapshots.
-  if (ui_context.active && ui_context.role == UiRole::kMenuBody)
-    return ui_context;
+double ReadMenuDividerY(uint8_t* base) {
   double divider_y = kDefaultMenuDividerY;
   // Retail frontend style pointer; entry zero is TOP_position_of_top_line.
   constexpr uint32_t kFrontendStylePointer = 0x82BF9D98;
@@ -318,7 +522,13 @@ UiContext MenuBodyUi(uint8_t* base) {
     if (Span(base, style, sizeof(float)))
       divider_y = Float(base, style);
   }
-  return MakeContext(UiRole::kMenuBody, {0.5, divider_y});
+  return divider_y;
+}
+UiContext MenuBodyUi(uint8_t* base) {
+  // Nested list, slider and hitbox passes must not compute different snapshots.
+  if (ui_context.active && ui_context.role == UiRole::kMenuBody)
+    return ui_context;
+  return MakeContext(UiRole::kMenuBody, {0.5, ReadMenuDividerY(base)});
 }
 UiContext RadarUi(uint8_t* base) {
   const auto state = Output();
@@ -523,6 +733,57 @@ FrontendLayoutScope::~FrontendLayoutScope() {
     if (Read(base_, addresses_[i]) == replacements_[i])
       Write(base_, addresses_[i], originals_[i]);
 }
+MenuBodyClipOverrideScope::MenuBodyClipOverrideScope(bool enabled)
+    : previous_(menu_body_clip_override) {
+  if (enabled)
+    menu_body_clip_override = true;
+}
+
+MenuBodyClipOverrideScope::~MenuBodyClipOverrideScope() {
+  menu_body_clip_override = previous_;
+}
+
+bool MenuBodyClipY(uint8_t* base,
+                   float* out_y0,
+                   float* out_y1,
+                   bool include_override) {
+  // sub_821F5788 activates NoFontTransform (baked_font_depth > 0), which makes
+  // CurrentUi() return empty even when DcScope/MenuBodyUi pushed kMenuBody.
+  const bool allow = (include_override && menu_body_clip_override) ||
+                     (ui_context.active && ui_context.role == UiRole::kMenuBody);
+  if (!allow) {
+    return false;
+  }
+  const double divider_y = ReadMenuDividerY(base);
+  if (!(divider_y > 0.05 && divider_y < 0.45)) {
+    return false;
+  }
+  if (out_y0) *out_y0 = float(divider_y);
+  if (out_y1) *out_y1 = float(1.0 - divider_y);
+  return true;
+}
+
+bool MenuBodyClipForBatchAddress(uint32_t guest_source,
+                                 uint32_t batch_start,
+                                 float* out_y0,
+                                 float* out_y1) {
+  if (!active_batch_spans || !guest_source || !batch_start || guest_source < batch_start) {
+    return false;
+  }
+  const uint32_t offset = guest_source - batch_start;
+  if (offset > kFontBatchMaxBytes) {
+    return false;
+  }
+  for (const auto& span : *active_batch_spans) {
+    if (offset >= span.start_off && offset < span.end_off) {
+      if (out_y0) *out_y0 = span.y0;
+      if (out_y1) *out_y1 = span.y1;
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace gta4::aspect
 
 // Only new strong hooks live here; existing hooks call the shared adapters above.
@@ -648,6 +909,7 @@ extern "C" void sub_8227F458(PPCContext& ctx, uint8_t* base) {
 }
 extern "C" void sub_821F6680(PPCContext& ctx, uint8_t* base) {
   using namespace gta4::aspect;
+  const FontBatchAuthorScope author_scope(ctx, base);
   if (append_depth) {
     // Shadow/outline recursive emissions already have a mapped origin; scale their
     // original offsets once without remapping the origin or font state again.
@@ -692,6 +954,8 @@ extern "C" void sub_821F6680(PPCContext& ctx, uint8_t* base) {
 }
 extern "C" void sub_821F5788(PPCContext& ctx, uint8_t* base) {
   const gta4::aspect::NoFontTransform baked;
+  const gta4::aspect::ActiveBatchClipScope batch_clip(
+      ctx.r3.u32, gta4::aspect::ActiveBatchClipScope::kFlush);
   const auto previous = gta4::zh_menu::batch_start;
   const auto previous_full = gta4::zh_full::batch_start;
   const uint32_t size = ctx.r4.u32 - ctx.r3.u32;
@@ -731,6 +995,13 @@ ASPECT_HUD_HOOK(sub_821C5480)
 ASPECT_HUD_HOOK(sub_821C5660)
 ASPECT_HUD_HOOK(sub_821C58E0)
 #undef ASPECT_HUD_HOOK
+extern "C" void sub_821BCEE0(PPCContext& ctx, uint8_t* base) {
+  const uint32_t dc_ptr = ctx.r3.u32;
+  const gta4::aspect::DcScope scope(ctx, base);
+  const gta4::aspect::ActiveBatchClipScope batch_clip(
+      dc_ptr, gta4::aspect::ActiveBatchClipScope::kDc);
+  __imp__sub_821BCEE0(ctx, base);
+}
 #define ASPECT_DC_HOOK(address)                             \
   extern "C" void address(PPCContext& ctx, uint8_t* base) { \
     const gta4::aspect::DcScope scope(ctx, base);           \
@@ -795,10 +1066,21 @@ extern "C" void sub_82255CC8(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82255CC8(ctx, base);
 }
 
+static void FinalizeConstructedDc(PPCContext& ctx, uint8_t* base,
+                                  void (*original)(PPCContext&, uint8_t*)) {
+  const uint32_t dc = ctx.r3.u32;
+  original(ctx, base);
+  gta4::aspect::FinalizeDc(base, dc);
+}
+
+// Text-batch draw command (vtable 0x8200138C -> executor sub_821BCEE0).
+extern "C" void sub_821BEE18(PPCContext& ctx, uint8_t* base) {
+  gta4::aspect::HandOffBatchSpansToDc(ctx.r3.u32, ctx.r4.u32, ctx.r5.u32);
+  FinalizeConstructedDc(ctx, base, __imp__sub_821BEE18);
+}
+
 // The frontend appends this command inline, bypassing sub_82146790. Capture the
 // component at construction as well; StableDcToken survives size publication.
 extern "C" void sub_821BF598(PPCContext& ctx, uint8_t* base) {
-  const uint32_t dc = ctx.r3.u32;
-  __imp__sub_821BF598(ctx, base);
-  gta4::aspect::FinalizeDc(base, dc);
+  FinalizeConstructedDc(ctx, base, __imp__sub_821BF598);
 }

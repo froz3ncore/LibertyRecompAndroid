@@ -2639,6 +2639,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   }
 
   if (execute_ui_drawers) {
+    SetLastPresentedGuestFrame(
+        (guest_output_image && guest_output_pass_recorded)
+            ? guest_output_properties.provenance.submitted_frame
+            : 0);
     // Draw the UI.
     VulkanUIDrawContext ui_draw_context(
         *this, paint_context_.swapchain_extent.width, paint_context_.swapchain_extent.height,

@@ -1,4 +1,5 @@
 #include "input/context_touch_layout.h"
+#include "input/mobile_touch_motion.h"
 
 #include <algorithm>
 #include <array>
@@ -98,6 +99,96 @@ bool OverlapsHud(const ContextTouchControl& control, const ContextTouchHudBounds
   return std::hypot(control.center_x - nearest_x, control.center_y - nearest_y) <= control.radius;
 }
 
+TEST_CASE("car buttons retain steering direction and isolate other layouts", "[input][touch][layout]") {
+  for (const bool mirror : {false, true}) {
+    ContextTouchLayoutOptions opts{.steering_buttons = true, .left_handed = mirror};
+    const auto car = SemanticLayout(M::kVehicleAutomobile, opts);
+    const auto& left = VisibleAction(car, A::kSteerLeft);
+    const auto& right = VisibleAction(car, A::kSteerRight);
+    CHECK(left.center_x + left.radius < right.center_x - right.radius);
+    CHECK(CountVisibleKind(car, K::kMovementStick) == 0);
+    CHECK(VisibleAction(car, A::kAccelerate).center_y == VisibleAction(car, A::kBrake).center_y);
+    CheckTrigger(car, A::kAccelerate, 2);
+    CheckTrigger(car, A::kBrake, 1);
+    for (auto mode : {M::kVehicleBike, M::kVehicleHelicopter, M::kVehicleBoat, M::kOnFoot}) {
+      const auto other = SemanticLayout(mode, opts);
+      CHECK(CountVisibleKind(other, K::kMovementStick) == 1);
+      CHECK_FALSE(FindAction(other, A::kSteerLeft));
+    }
+    const std::array<TouchScriptControl, 1> sticks{{{TouchScriptQueryKind::kAnalogueSticks}}};
+    const auto script = SemanticLayout(M::kVehicleAutomobile, opts, sticks);
+    CHECK(CountVisibleKind(script, K::kMovementStick) == 1);
+    CHECK(CountVisibleKind(script, K::kRightStick) == 1);
+  }
+  CHECK(CountVisibleKind(SemanticLayout(M::kVehicleAutomobile), K::kMovementStick) == 1);
+}
+
+TEST_CASE("car steering response preserves full lock and releases cleanly", "[input][touch][layout]") {
+  CHECK(ContextSteeringButtons(-1, -1, 100) == 0);
+  CHECK(ContextSteeringButtons(0.2, 0, 100) == 0);
+  CHECK(ContextSteeringButtons(0, -1, 100) < 0);
+  CHECK(ContextSteeringButtons(-1, 0, 100) > 0);
+  CHECK(ContextSteeringButtons(0.18, -1, 100) == -255);
+  CHECK(ContextSteeringButtons(-1, 0.09, 200) == 255);
+  CHECK(ContextSteeringButtons(-1, 0.09, 50) < ContextSteeringButtons(-1, 0.09, 100));
+  for (int pct : {25, 100, 200}) {
+    CHECK(ContextSteeringAxis(0, pct) == 0);
+    CHECK(ContextSteeringAxis(255, pct) == 255);
+    CHECK(ContextSteeringAxis(-255, pct) == -255);
+  }
+  CHECK(ContextSteeringAxis(100, 50) < 100);
+  CHECK(ContextSteeringAxis(100, 200) > 100);
+  CHECK(ContextSteeringAxis(-100, 100) == -100);
+}
+
+TEST_CASE("mobile swipes scale with usable height and walking is time based", "[input][touch]") {
+  for (const int h : {360, 720, 738, 1080, 1440}) {
+    CHECK(std::abs(h * 0.25 * TouchLookScale(h, true) - 180.0) < 0.00001);
+    CHECK(TouchLookScale(h, false) == 1.0);
+  }
+  CHECK(TouchLookScale(0, true) == 1.0);
+  const auto sample = [](int hz, int ms) {
+    TouchWalkFilter f;
+    int32_t x, y;
+    for (int i = 0; i < hz / 10; ++i) {
+      x = 255; y = -127;
+      f.Update(x, y, 1.0 / hz, ms, true);
+    }
+    const int result = x;
+    x = y = 0;
+    f.Update(x, y, 1.0 / hz, ms, false);
+    CHECK(x == 0);
+    CHECK(y == 0);
+    CHECK(f.x == 0);
+    CHECK(f.y == 0);
+    return result;
+  };
+  CHECK(sample(30, 35) == sample(60, 35));
+  CHECK(sample(60, 35) < 255);
+  CHECK(sample(30, 0) == 255);
+}
+
+TEST_CASE("touch gyro respects screen rotation, sample gaps and neutral noise", "[input][touch]") {
+  for (int rotation : {0, 1, 2, 3}) {
+    TouchGyro gyro;
+    gyro.Sample(1, 0, rotation, 10000000, 1);
+    CHECK(gyro.dx == 0);
+    gyro.Sample(1, 0, rotation, 20000000, 1);
+    if (rotation == 0) CHECK(gyro.dy < 0);
+    if (rotation == 1) CHECK(gyro.dx < 0);
+    if (rotation == 2) CHECK(gyro.dy > 0);
+    if (rotation == 3) CHECK(gyro.dx > 0);
+    gyro.Sample(1, 0, rotation, 500000000, 1);
+    gyro.Sample(0.005, -0.005, rotation, 510000000, 1);
+    CHECK(gyro.dx == 0);
+    CHECK(gyro.dy == 0);
+    gyro.Sample(1, 1, rotation, 520000000, 1);
+    gyro.Sample(1, 1, (rotation+1)%4, 530000000, 1);
+    CHECK(gyro.dx == 0);
+    CHECK(gyro.dy == 0);
+  }
+}
+
 TEST_CASE("context touch layout is hidden for invalid presentation", "[input][touch][layout]") {
   auto viewport = TestViewport();
   SECTION("focus lost") { viewport.focused = false; }
@@ -161,6 +252,50 @@ TEST_CASE("on foot controls use native actions for the observed combat state", "
     CheckButton(layout, A::kJumpClimb, X_INPUT_GAMEPAD_X);
     CheckButton(layout, A::kRunSprint, X_INPUT_GAMEPAD_A);
     CHECK(std::string_view(VisibleAction(layout, A::kFire).label.data()) == "PUNCH");
+  }
+}
+
+TEST_CASE("phone keeps the lower right clear and the D-pad above movement", "[input][touch][layout]") {
+  for (float aspect : {4.0f / 3, 16.0f / 9, 20.0f / 9}) {
+    auto v = TestViewport();
+    v.safe_width = v.safe_height * aspect;
+    v.output_width = v.safe_width + 2 * v.safe_x;
+    v.host_space = true;
+    const auto phone = ContextPhoneBounds(v);
+    for (auto mode : {M::kOnFoot, M::kVehicleAutomobile, M::kVehicleHelicopter}) {
+      for (bool mirror : {false, true}) {
+        for (float scale : {0.65f, 1.0f, 1.8f}) {
+          CAPTURE(aspect, mode, mirror, scale);
+          auto layout = BuildContextTouchLayout(mode, v, {}, {.contextual = true, .steering_buttons = true,
+              .phone_visible = true, .armed = true, .left_handed = mirror, .button_scale = scale});
+          const auto& up = VisibleAction(layout, A::kPhoneUp);
+          const auto& down = VisibleAction(layout, A::kPhoneDown);
+          const auto& left = VisibleAction(layout, A::kPhoneLeft);
+          const auto& right = VisibleAction(layout, A::kPhoneRight);
+          CHECK(up.center_x == down.center_x);
+          CHECK(left.center_y == right.center_y);
+          CHECK(left.center_x < up.center_x);
+          CHECK(up.center_x < right.center_x);
+          CHECK(up.center_y < left.center_y);
+          CHECK(left.center_y < down.center_y);
+          CHECK(right.center_x < v.safe_x + v.safe_width * 0.30f);
+          CHECK(up.center_y - up.radius > v.safe_y + v.safe_height * 0.40f);
+          CheckButton(layout, A::kPhoneAccept, X_INPUT_GAMEPAD_A);
+          CheckButton(layout, A::kPhoneBack, X_INPUT_GAMEPAD_B);
+          for (size_t i = 0; i < layout.control_count; ++i) {
+            const auto& c = layout.controls[i];
+            if (!c.visible || c.kind == K::kLookSurface) continue;
+            CHECK((c.center_x + c.radius <= phone.left || c.center_y + c.radius <= phone.top));
+            if (c.action < A::kPhoneUp || c.action > A::kPhoneBack) continue;
+            for (size_t j = 0; j < layout.control_count; ++j) {
+              const auto& other = layout.controls[j];
+              if (i == j || !other.visible || other.kind == K::kLookSurface) continue;
+              CHECK(std::hypot(c.center_x - other.center_x, c.center_y - other.center_y) >= c.radius + other.radius);
+            }
+          }
+        }
+      }
+    }
   }
 }
 

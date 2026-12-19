@@ -59,6 +59,8 @@ set(GTA4_APP_SOURCES
     src/input/context_touch_activity_layout.cpp
     src/input/context_touch_overlay.cpp
     src/input/gamepad_touch_overlay.cpp
+    src/input/liberty_touch_overlay.cpp
+    src/ui/zh_text_overlay.cpp
     src/gta4_touch_guest_hooks.cpp
     src/network/community_multiplayer.cpp
     src/network/gta4_voice_audio.cpp
@@ -405,7 +407,8 @@ elseif(ANDROID)
         src/android/android_thread_pinning.cpp
         src/android/android_power.cpp
         src/android/android_perf_jni.cpp
-        src/android/android_trainer_jni.cpp)
+        src/android/android_trainer_jni.cpp
+        src/android/android_vibration_jni.cpp)
     # The launcher's installer: the same source inspection and installation
     # code as the in-game installer dialog, without the rest of the title, so
     # the launcher process can install the game before it ever starts.

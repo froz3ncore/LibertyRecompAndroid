@@ -36,6 +36,9 @@ REXCVAR_DECLARE(std::string, gta4_episode_startup_prompt);
 REXCVAR_DEFINE_BOOL(gta4_frontend_advanced_graphics_menu, true, "GTA IV/Frontend",
                     "Add an Advanced Graphics page without exceeding the retail 20-row list widget")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(gta4_default_subtitles, false, "GTA IV/Frontend",
+                    "Default subtitles to ON when no subtitle preference is saved in user profile")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 void GTA4_RunWithPrimaryPlayerInfoAlias(PPCContext& ctx, uint8_t* base,
                                         void (*function)(PPCContext&, uint8_t*));
@@ -53,6 +56,8 @@ constexpr uint32_t kDisplayOptionsCount = 0x831DAEFC;
 constexpr uint32_t kDisplayOptionsCapacity = 0x831DAEFE;
 constexpr uint32_t kCurrentScreenAddress = 0x82BFA124;
 constexpr uint32_t kPauseMenuActiveAddress = 0x82BF9EF4;
+constexpr uint32_t kPreferencesArrayAddress = 0x82BF9EF8u;
+constexpr uint32_t kProfileSettingsGlobalAddress = 0x82BAFA44u;
 constexpr uint32_t kOptionRecordSize = 22;
 constexpr uint32_t kOptionActionOffset = 0;
 constexpr uint32_t kOptionLabelOffset = 1;
@@ -206,6 +211,8 @@ enum class TextId : uint8_t {
   kUltraPerformance,
   kFsr3FrameGeneration,
   kDlssFrameGeneration,
+  kHalf,
+  kQuarter,
   kCount,
 };
 
@@ -389,6 +396,8 @@ constexpr std::array kAnisotropicChoices = {
 };
 constexpr std::array kReflectionChoices = {
     Choice{"original", TextId::kOriginal},
+    Choice{"half", TextId::kHalf},
+    Choice{"quarter", TextId::kQuarter},
     Choice{"1080p", TextId::k1080p},
     Choice{"full", TextId::kFull},
 };
@@ -598,6 +607,8 @@ constexpr std::array<std::string_view, static_cast<size_t>(TextId::kCount)> kStr
     "Ultra Performance",
     "FSR 2x",
     "DLSS 2x",
+    "Half",
+    "Quarter",
 };
 
 struct NativePageState {
@@ -1279,6 +1290,84 @@ void WriteSentinelRow(uint8_t* base, uint32_t destination) {
   REX_STORE_U8(destination + kOptionActionOffset, kEndOfMenuOptions);
 }
 
+std::optional<uint16_t> g_subtitles_pref_index;
+
+uint32_t ProfileKeyForDisplayPreferenceOffset(uint32_t offset_bytes) {
+  switch (offset_bytes) {
+    case 8: return 208;
+    case 48: return 200;
+    case 52: return 201;
+    case 56: return 202;
+    case 64: return 203;
+    case 68: return 205;
+    case 72: return 413;
+    case 76: return 207;
+    case 80: return 209;
+    case 84: return 204;
+    case 128: return 206;
+    default: return 0;
+  }
+}
+
+void DiscoverSubtitlesPreferenceIndex(uint8_t* base) {
+  const uint32_t vector = ScreenOptionsAddress(kDisplayScreen);
+  const uint32_t rows = REX_LOAD_U32(vector);
+  const uint16_t count = REX_LOAD_U16(vector + 4);
+  if (rows == 0 || count > kMenuTraceRowLimit) {
+    return;
+  }
+  for (uint16_t index = 0; index < count; ++index) {
+    const uint32_t row = rows + static_cast<uint32_t>(index) * kOptionRecordSize;
+    if (GuestStringEquals(base, row + kOptionLabelOffset, "MO_SUB", kOptionLabelCapacity)) {
+      const uint16_t pref_index = REX_LOAD_U16(row + kOptionValueOffset);
+      if (!g_subtitles_pref_index || *g_subtitles_pref_index != pref_index) {
+        g_subtitles_pref_index = pref_index;
+        REXLOG_INFO("GTA IV frontend: discovered MO_SUB preference index={} (offset={})",
+                    pref_index, static_cast<uint32_t>(pref_index) * 4u);
+      }
+      return;
+    }
+  }
+}
+
+bool HasSavedProfileSettingKey(uint8_t* base, uint32_t key_id) {
+  if (key_id == 0) {
+    return false;
+  }
+  const uint32_t profile_ptr = REX_LOAD_U32(kProfileSettingsGlobalAddress);
+  if (profile_ptr == 0 || REX_LOAD_U8(profile_ptr + 16) == 0) {
+    return false;
+  }
+  const uint16_t count = REX_LOAD_U16(profile_ptr + 44);
+  const uint32_t entries = REX_LOAD_U32(profile_ptr + 40);
+  if (entries == 0 || count > 512) {
+    return false;
+  }
+  for (uint16_t i = 0; i < count; ++i) {
+    if (REX_LOAD_U32(entries + static_cast<uint32_t>(i) * 8u) == key_id) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void ApplyDefaultSubtitlesIfUnset(uint8_t* base) {
+  if (!REXCVAR_GET(gta4_default_subtitles) || !g_subtitles_pref_index.has_value()) {
+    return;
+  }
+  const uint32_t offset = static_cast<uint32_t>(*g_subtitles_pref_index) * 4u;
+  const uint32_t profile_key = ProfileKeyForDisplayPreferenceOffset(offset);
+  if (profile_key != 0 && HasSavedProfileSettingKey(base, profile_key)) {
+    return;
+  }
+  const uint32_t target_address = kPreferencesArrayAddress + offset;
+  if (REX_LOAD_U32(target_address) == 0) {
+    REX_STORE_U32(target_address, 1u);
+    REXLOG_INFO("GTA IV frontend: defaulted subtitles ON (pref index={}, key={})",
+                *g_subtitles_pref_index, profile_key);
+  }
+}
+
 size_t StringPoolBytes() {
   size_t bytes = 0;
   for (std::string_view value : kStringPool) {
@@ -1793,11 +1882,18 @@ extern "C" void sub_82241428(PPCContext& ctx, uint8_t* base) {
 extern "C" void sub_82157F90(PPCContext& ctx, uint8_t* base) {
   ReleaseDisplayExtension(ctx, base);
   __imp__sub_82157F90(ctx, base);
+  DiscoverSubtitlesPreferenceIndex(base);
+  ApplyDefaultSubtitlesIfUnset(base);
   TraceScreenRows(base, "stock-loaded", kAudioScreen);
   TraceScreenRows(base, "stock-loaded", kDisplayScreen);
   InstallDisplayExtension(ctx, base);
   TraceScreenRows(base, "extension-published", kAudioScreen);
   TraceScreenRows(base, "extension-published", kDisplayScreen);
+}
+
+extern "C" void sub_82257BC0(PPCContext& ctx, uint8_t* base) {
+  __imp__sub_82257BC0(ctx, base);
+  ApplyDefaultSubtitlesIfUnset(base);
 }
 
 extern "C" void sub_8221FD88(PPCContext& ctx, uint8_t* base) {

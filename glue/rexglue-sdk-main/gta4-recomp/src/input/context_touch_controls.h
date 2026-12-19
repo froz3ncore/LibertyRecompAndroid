@@ -19,7 +19,11 @@ struct ContextTouchOverlaySnapshot {
   float right_y = 0.0f;
   float fade_alpha = 1.0f;
   bool movement_owned = false;
+  bool invisible_stick = false;
+  bool aim_locked = false;
+  TouchAction editor_selected = TouchAction::kNone;
   bool editor = false;
+  bool symbols = false;
   bool visible = false;
   // Immutable presentation-only layer; it never participates in hit testing.
   std::shared_ptr<const ContextTouchLayout> outgoing_layout;

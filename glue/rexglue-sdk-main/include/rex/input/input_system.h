@@ -75,6 +75,10 @@ class InputSystem : public system::IInputSystem {
   std::array<MergedStateTracker, 4> merged_state_trackers_{};
 };
 
+/// Callback invoked with Xbox 360 motor speeds (0..65535) for Android device vibration.
+using PhoneVibrationCallback = void (*)(uint16_t left_motor, uint16_t right_motor);
+void SetPhoneVibrationCallback(PhoneVibrationCallback callback);
+
 /// Create a default InputSystem with SDL + NOP drivers.
 /// In tool mode, only the NOP driver is added.
 std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode);

@@ -85,6 +85,15 @@ public class LauncherActivity extends Activity {
     private static final int REQUEST_SOURCE = 10;
     /** Requests for folder selection per source: REQUEST_SOURCE_TREE + row index. */
     private static final int REQUEST_SOURCE_TREE = 20;
+    private static final int REQUEST_SAVE_EXPORT = 30;
+    private static final int REQUEST_SAVE_IMPORT = 31;
+    private static final int REQUEST_TOUCH_EXPORT = 32;
+    private static final int REQUEST_TOUCH_IMPORT = 33;
+    private List<SaveManager.SaveSlotInfo> mPendingSaveExportSlots;
+    private android.app.Dialog mSaveManagerDialog;
+    private LinearLayout mSaveListContainer;
+    private TextView mSaveTargetXuidView;
+    private Button mSaveExportAllBtn;
     private static final int SOURCE_GAME = 0;
     private static final int SOURCE_UPDATE = 1;
     private static final int SOURCE_TLAD = 2;
@@ -155,7 +164,7 @@ public class LauncherActivity extends Activity {
         refreshStatus();
         if (mInstallerReady) refreshInstall();
         refreshCrash();
-        refreshGraphicsSummary();
+        refreshSettingsSummary();
         mMain.removeCallbacks(mStopDebugLog);
         mMain.postDelayed(mStopDebugLog, 10000);
     }
@@ -266,6 +275,7 @@ public class LauncherActivity extends Activity {
     private TextView mStatus;
     private TextView mLastLaunch;
     private TextView mGraphicsSummary;
+    private Button mTouchLayout;
 
     private View buildLayout() {
         int pad = dp(20);
@@ -331,6 +341,12 @@ public class LauncherActivity extends Activity {
         shareLogsParams.topMargin = dp(8);
         left.addView(shareLogs, shareLogsParams);
 
+        mTouchLayout = button(tr("按键布局", "Touch layout"), false);
+        mTouchLayout.setOnClickListener(v -> showTouchSettings());
+        LinearLayout.LayoutParams touchParams = new LinearLayout.LayoutParams(dp(260), dp(48));
+        touchParams.topMargin = dp(10);
+        left.addView(mTouchLayout, touchParams);
+
         Button graphics = button(tr("画面与运行设置", "Graphics & tuning settings"), false);
         graphics.setOnClickListener(v -> showGraphicsSettings());
         LinearLayout.LayoutParams graphicsParams = new LinearLayout.LayoutParams(dp(260), dp(44));
@@ -346,6 +362,12 @@ public class LauncherActivity extends Activity {
         LinearLayout.LayoutParams perfParams = new LinearLayout.LayoutParams(dp(260), dp(44));
         perfParams.topMargin = dp(10);
         left.addView(perfTest, perfParams);
+
+        Button saveManager = button(tr("存档管理（导入/导出）", "Save Manager (Import / Export)"), false);
+        saveManager.setOnClickListener(v -> showSaveManager());
+        LinearLayout.LayoutParams saveMgrParams = new LinearLayout.LayoutParams(dp(260), dp(44));
+        saveMgrParams.topMargin = dp(8);
+        left.addView(saveManager, saveMgrParams);
 
         TextView debugNote = text(tr(
                 "调试日志保存于 Android/data/" + getPackageName() + "/files/" + DebugLog.DIRECTORY + "/。",
@@ -1585,6 +1607,32 @@ public class LauncherActivity extends Activity {
             }
             return;
         }
+        if (requestCode == REQUEST_SAVE_EXPORT) {
+            List<SaveManager.SaveSlotInfo> slots = mPendingSaveExportSlots;
+            mPendingSaveExportSlots = null;
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && slots != null) {
+                exportSavesToUri(data.getData(), slots);
+            }
+            return;
+        }
+        if (requestCode == REQUEST_SAVE_IMPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                inspectSaveImportUri(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQUEST_TOUCH_EXPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                exportTouchLayoutToUri(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQUEST_TOUCH_IMPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                importTouchLayoutFromUri(data.getData());
+            }
+            return;
+        }
         if (requestCode != REQUEST_DRIVER_ZIP || resultCode != RESULT_OK || data == null
                 || data.getData() == null) {
             return;
@@ -1785,6 +1833,23 @@ public class LauncherActivity extends Activity {
                 tr("超大 (130%)", "Extra Large (130%)")};
     }
 
+    private static final String[] REFL_RES_VALUES = {"original", "half", "quarter"};
+    private static String[] reflResLabels() {
+        return new String[] {
+                tr("原版（默认）", "Original (default)"),
+                tr("1/2 分辨率（减负）", "Half (1/2 · lighter)"),
+                tr("1/4 分辨率（省电）", "Quarter (1/4 · fastest)")};
+    }
+
+    private static final String[] COMPILE_THREADS_VALUES = {"1", "2", "3", "4"};
+    private static String[] compileThreadsLabels() {
+        return new String[] {
+                tr("1 线程（默认）", "1 thread (default)"),
+                tr("2 线程", "2 threads"),
+                tr("3 线程", "3 threads"),
+                tr("4 线程", "4 threads")};
+    }
+
     private final class ArgsConfig {
         final List<String> lines = new ArrayList<>();
 
@@ -1847,14 +1912,487 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    private void refreshGraphicsSummary() {
+    private static final String[] TOUCH_LAYOUTS = {"gamepad", "context", "liberty"};
+    private static final String[] TOUCH_MODES = {"auto", "on", "off"};
+    private static final String[] STICK_MODES = {"auto", "fixed", "floating", "invisible"};
+    private static final String[] XHYN_MOVE_MODES = {"fixed", "floating", "invisible"};
+    private static final String[] XHYN_CAM_MODES = {"swipe", "stick"};
+    private static final int TOUCH_LAYOUT_ID = 3800;
+    private static final int TOUCH_MODE_ID = 3900;
+    private static final int GYRO_MODE_ID = 4000;
+    private static final int STICK_MODE_ID = 4300;
+    private static final int XHYN_MOVE_ID = 4400;
+    private static final int XHYN_CAM_ID = 4500;
+
+    private File activeTouchLayoutFile() {
+        return new File(new File(mDataRoot, "LibertyRecomp"), "touch-controls.ini");
+    }
+
+    private File touchLayoutSlotFile(int slot) {
+        File dir = new File(new File(mDataRoot, "LibertyRecomp"), "touch_layouts");
+        return new File(dir, "slot" + slot + ".ini");
+    }
+
+    private static boolean isValidTouchLayoutText(String text) {
+        if (text == null) return false;
+        String trimmed = text.trim();
+        return trimmed.startsWith("liberty-touch 1");
+    }
+
+    private static String readUtf8File(File file) throws IOException {
+        byte[] bytes = java.nio.file.Files.readAllBytes(file.toPath());
+        return new String(bytes, StandardCharsets.UTF_8);
+    }
+
+    private static void writeUtf8File(File file, String content) throws IOException {
+        File parent = file.getParentFile();
+        if (parent != null && !parent.exists() && !parent.mkdirs()) {
+            throw new IOException("mkdir failed: " + parent);
+        }
+        try (OutputStream out = new FileOutputStream(file, false)) {
+            out.write(content.getBytes(StandardCharsets.UTF_8));
+        }
+    }
+
+    private void exportTouchLayoutToUri(Uri uri) {
+        File active = activeTouchLayoutFile();
+        if (!active.isFile()) {
+            toast(tr("尚未保存自定义触控布局，请先在游戏内调整或编辑后导出。",
+                    "No custom touch layout saved yet. Edit or save in-game first."));
+            return;
+        }
+        try {
+            String content = readUtf8File(active);
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
+                if (out == null) throw new IOException("openOutputStream returned null");
+                out.write(content.getBytes(StandardCharsets.UTF_8));
+            }
+            toast(tr("触控布局已导出。", "Touch layout exported."));
+        } catch (IOException e) {
+            Log.e(TAG, "export touch layout failed", e);
+            toast(tr("导出布局失败：", "Export failed: ") + e.getMessage());
+        }
+    }
+
+    private void importTouchLayoutFromUri(Uri uri) {
+        try {
+            StringBuilder sb = new StringBuilder();
+            try (InputStream in = getContentResolver().openInputStream(uri);
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
+                String line;
+                int count = 0;
+                while ((line = reader.readLine()) != null && ++count <= 2048) {
+                    sb.append(line).append('\n');
+                }
+            }
+            String content = sb.toString();
+            if (!isValidTouchLayoutText(content)) {
+                toast(tr("无效的布局文件（缺少 liberty-touch 1 文件头）。",
+                        "Invalid layout file (missing liberty-touch 1 header)."));
+                return;
+            }
+            File active = activeTouchLayoutFile();
+            if (active.isFile()) {
+                writeUtf8File(new File(active.getParentFile(), "touch-controls.ini.bak"),
+                        readUtf8File(active));
+            }
+            writeUtf8File(active, content);
+            toast(tr("触控布局已导入（旧布局已备份为 touch-controls.ini.bak）。",
+                    "Touch layout imported (previous layout backed up)."));
+        } catch (IOException e) {
+            Log.e(TAG, "import touch layout failed", e);
+            toast(tr("导入布局失败：", "Import failed: ") + e.getMessage());
+        }
+    }
+
+    private static int touchPercent(String raw, int min, int max) {
+        if (raw == null) return 100;
+        try {
+            return Math.max(min, Math.min(max, Integer.parseInt(raw)));
+        } catch (NumberFormatException ignored) {
+            return 100;
+        }
+    }
+
+    private android.widget.SeekBar touchSlider(LinearLayout panel, ArgsConfig cfg,
+                                               String key, String name, int min, int max) {
+        TextView label = text("", 14, R.color.picker_text);
+        panel.addView(label, matchWrap(dp(6)));
+        android.widget.SeekBar bar = new android.widget.SeekBar(this);
+        bar.setMin(min);
+        bar.setMax(max);
+        bar.setProgress(touchPercent(cfg.get(key), min, max));
+        bar.setContentDescription(name);
+        bar.setMinimumHeight(dp(44));
+        bar.setKeyProgressIncrement(5);
+        label.setText(name + "   " + bar.getProgress() + "%");
+        bar.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar view, int progress, boolean user) {
+                label.setText(name + "   " + progress + "%");
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar view) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar view) {}
+        });
+        panel.addView(bar, matchWrap(0));
+        return bar;
+    }
+
+    private void showTouchSettings() {
+        ArgsConfig cfg = new ArgsConfig();
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(20), dp(4), dp(20), dp(8));
+        scroll.addView(panel);
+
+        LinearLayout columns = new LinearLayout(this);
+        boolean wide = getResources().getConfiguration().screenWidthDp >= 600;
+        columns.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        panel.addView(columns, matchWrap(0));
+        LinearLayout layouts = new LinearLayout(this);
+        LinearLayout modes = new LinearLayout(this);
+        for (LinearLayout column : new LinearLayout[]{layouts, modes}) {
+            column.setOrientation(LinearLayout.VERTICAL);
+            columns.addView(column, wide ? new LinearLayout.LayoutParams(0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT, 1f) : matchWrap(0));
+        }
+        RadioGroup layout = optionChoice(layouts, tr("按键布局", "Touch layout"), TOUCH_LAYOUTS,
+                new String[]{tr("Xbox 手柄（默认）", "Xbox (default)"),
+                        tr("智能触控（本项目）", "Mobile (context)"),
+                        tr("XHYN 触控（Liberty）", "XHYN Mobile (liberty)")},
+                cfg.get("gta4_touch_layout"), TOUCH_LAYOUT_ID);
+        RadioGroup mode = optionChoice(modes, tr("触屏按键显示", "Show controls"), TOUCH_MODES,
+                new String[]{tr("自动（连接手柄时隐藏）", "Auto (hide with gamepad)"),
+                        tr("始终显示", "Always"), tr("隐藏", "Never")},
+                cfg.get("touch_controls"), TOUCH_MODE_ID);
+        for (RadioGroup group : new RadioGroup[]{layout, mode}) {
+            for (int i = 0; i < group.getChildCount(); i++) {
+                group.getChildAt(i).setMinimumHeight(dp(48));
+            }
+        }
+
+        TextView help = text("", 13, R.color.picker_muted);
+        panel.addView(help, matchWrap(dp(8)));
+        LinearLayout tuning = new LinearLayout(this);
+        tuning.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(tuning, matchWrap(dp(6)));
+        android.widget.CheckBox arrows = styledCheck(
+                tr("汽车使用左右转向键", "Use steering buttons in cars"),
+                tr("轻点微调，长按打满。左右键之间、油门和刹车之间都可以滑动切换。关闭后使用摇杆。",
+                        "Tap to nudge, hold for full lock. Slide between arrows or pedals. Turn off for stick steering."),
+                "true".equals(cfg.get("gta4_touch_steering_buttons")));
+        tuning.addView(arrows, matchWrap(dp(4)));
+        android.widget.CheckBox symbols = styledCheck(
+                tr("动作按键使用图标（45+ 动作）", "Use vector action icons (45+ actions)"),
+                tr("步行、战斗、驾驶、飞行与手机常用动作显示矢量图标，编辑器保持文字。",
+                        "Vector icons for on-foot, combat, driving, flight and phone actions; text in editor."),
+                "true".equals(cfg.get("gta4_touch_symbols")));
+        tuning.addView(symbols, matchWrap(dp(4)));
+        android.widget.CheckBox aimLock = styledCheck(
+                tr("长按锁定瞄准（0.45 秒）", "Long-press aim lock (0.45s)"),
+                tr("按住瞄准键约 0.45 秒后松手保持瞄准，再次轻点解锁（上车/开手机自动解除）。",
+                        "Hold Aim for ~0.45s to keep aiming hands-free; tap again to unlock."),
+                "true".equals(cfg.get("gta4_touch_aim_lock")));
+        tuning.addView(aimLock, matchWrap(dp(4)));
+        RadioGroup stickMode = optionChoice(tuning, tr("移动摇杆模式", "Movement stick mode"),
+                STICK_MODES,
+                new String[]{tr("跟随局内布局（默认）", "Follow in-game setting (default)"),
+                        tr("固定摇杆", "Fixed stick"),
+                        tr("浮动摇杆", "Floating stick"),
+                        tr("隐形摇杆（不按隐藏）", "Invisible stick (hidden until touched)")},
+                cfg.get("gta4_touch_stick_mode") != null ? cfg.get("gta4_touch_stick_mode") : "auto",
+                STICK_MODE_ID);
+        android.widget.CheckBox normalize = styledCheck(
+                tr("统一滑动灵敏度", "Scale swipes to screen height"),
+                tr("按屏幕高度换算滑动距离。关闭可恢复旧版按像素计算。", "Turn off for the previous pixel-based response."),
+                !"false".equals(cfg.get("gta4_touch_normalize")));
+        tuning.addView(normalize, matchWrap(dp(4)));
+        android.widget.CheckBox smooth = styledCheck(
+                tr("步行摇杆平滑", "Smooth walking stick"),
+                tr("缓和方向突变，松手立即回中。", "Soften changes of direction and stop immediately on release."),
+                !"0".equals(cfg.get("gta4_touch_walk_ms")));
+        tuning.addView(smooth, matchWrap(dp(4)));
+        tuning.addView(text(tr("100% 为基础速度。汽车转向影响方向控制，载具镜头影响滑动视角。",
+                "100% keeps the original response. Car steering and vehicle camera speed are independent."),
+                13, R.color.picker_muted), matchWrap(dp(10)));
+        String[] keys = {"gta4_touch_look_pct", "gta4_touch_aim_pct", "gta4_touch_vehicle_pct",
+                "gta4_touch_flight_pct", "gta4_touch_steer_pct"};
+        String[] titles = {tr("步行镜头", "On-foot camera"), tr("瞄准镜头", "Aiming"),
+                tr("载具镜头", "Vehicle camera"), tr("飞行与跳伞镜头", "Flight and parachute camera"),
+                tr("汽车转向", "Car steering")};
+        android.widget.SeekBar[] bars = new android.widget.SeekBar[keys.length];
+        for (int i = 0; i < keys.length; ++i) {
+            boolean steering = keys[i].equals("gta4_touch_steer_pct");
+            bars[i] = touchSlider(tuning, cfg, keys[i], titles[i], steering ? 25 : 10, steering ? 200 : 300);
+        }
+        String[] gyroModes = {"off", "aim", "always"};
+        RadioGroup gyro = optionChoice(tuning, tr("陀螺仪辅助", "Gyroscope"), gyroModes,
+                new String[]{tr("关闭", "Off"), tr("仅瞄准时", "When aiming"),
+                        tr("始终开启", "Always during gameplay")}, cfg.get("android_touch_gyro"), GYRO_MODE_ID);
+        android.widget.SeekBar gyroGain = touchSlider(tuning, cfg, "android_touch_gyro_pct",
+                tr("陀螺仪灵敏度", "Gyroscope sensitivity"), 10, 300);
+        android.hardware.SensorManager sensors = getSystemService(android.hardware.SensorManager.class);
+        if (sensors == null || sensors.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE) == null) {
+            gyro.check(GYRO_MODE_ID);
+            for (int i = 1; i < gyro.getChildCount(); ++i) gyro.getChildAt(i).setEnabled(false);
+            tuning.addView(text(tr("未检测到陀螺仪", "No gyroscope detected"), 13, R.color.picker_muted));
+        }
+        gyroGain.setEnabled(gyro.getCheckedRadioButtonId() != GYRO_MODE_ID);
+        gyro.setOnCheckedChangeListener((group, id) -> gyroGain.setEnabled(id != GYRO_MODE_ID));
+        Button reset = button(tr("恢复默认灵敏度", "Reset sensitivity"), false);
+        reset.setOnClickListener(v -> {
+            for (android.widget.SeekBar bar : bars) bar.setProgress(100);
+            gyroGain.setProgress(100);
+        });
+        tuning.addView(reset, matchWrap(dp(4)));
+
+        TextView profileTitle = text(tr("自定义布局方案与导入/导出", "Layout Profiles & Import / Export"),
+                14, R.color.picker_text);
+        profileTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        tuning.addView(profileTitle, matchWrap(dp(12)));
+        tuning.addView(text(tr("可将当前 touch-controls.ini 存为 3 套独立方案随时切换，或导出/导入分享。",
+                "Save your current touch-controls.ini into 3 independent slots, or export/import .ini files."),
+                12, R.color.picker_muted), matchWrap(dp(2)));
+        for (int s = 1; s <= 3; ++s) {
+            final int slot = s;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            TextView status = text("", 13, R.color.picker_text);
+            Runnable refreshSlot = () -> status.setText(tr("方案 " + slot, "Slot " + slot)
+                    + (touchLayoutSlotFile(slot).isFile()
+                       ? tr("（已保存）", " (saved)") : tr("（空）", " (empty)")));
+            refreshSlot.run();
+            row.addView(status, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            Button saveSlot = button(tr("保存", "Save"), false);
+            Button loadSlot = button(tr("载入", "Load"), false);
+            LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(74), dp(38));
+            bp.leftMargin = dp(6);
+            row.addView(saveSlot, bp);
+            row.addView(loadSlot, bp);
+            saveSlot.setOnClickListener(v -> {
+                File active = activeTouchLayoutFile();
+                if (!active.isFile()) {
+                    toast(tr("尚无已保存布局，请先在游戏内点击「触控→保存」。",
+                            "No active layout file yet. Save in-game Touch settings first."));
+                    return;
+                }
+                try {
+                    writeUtf8File(touchLayoutSlotFile(slot), readUtf8File(active));
+                    refreshSlot.run();
+                    toast(tr("已保存到方案 " + slot + "。", "Saved to Slot " + slot + "."));
+                } catch (IOException e) {
+                    toast(tr("保存方案失败：", "Save slot failed: ") + e.getMessage());
+                }
+            });
+            loadSlot.setOnClickListener(v -> {
+                File src = touchLayoutSlotFile(slot);
+                if (!src.isFile()) {
+                    toast(tr("方案 " + slot + " 为空。", "Slot " + slot + " is empty."));
+                    return;
+                }
+                try {
+                    String content = readUtf8File(src);
+                    if (!isValidTouchLayoutText(content)) {
+                        toast(tr("方案文件已损坏。", "Slot file is invalid."));
+                        return;
+                    }
+                    writeUtf8File(activeTouchLayoutFile(), content);
+                    toast(tr("已载入方案 " + slot + "，下次启动游戏生效。",
+                            "Loaded Slot " + slot + " for the next game launch."));
+                } catch (IOException e) {
+                    toast(tr("载入方案失败：", "Load slot failed: ") + e.getMessage());
+                }
+            });
+            tuning.addView(row, matchWrap(dp(6)));
+        }
+        LinearLayout ioRow = new LinearLayout(this);
+        ioRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button exportLayout = button(tr("导出布局 (.ini)", "Export (.ini)"), false);
+        Button importLayout = button(tr("导入布局 (.ini)", "Import (.ini)"), false);
+        LinearLayout.LayoutParams ioLp = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        LinearLayout.LayoutParams ioLp2 = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        ioLp2.leftMargin = dp(8);
+        ioRow.addView(exportLayout, ioLp);
+        ioRow.addView(importLayout, ioLp2);
+        exportLayout.setOnClickListener(v -> {
+            if (!activeTouchLayoutFile().isFile()) {
+                toast(tr("尚无已保存布局，请先在游戏内点击「触控→保存」。",
+                        "No active layout file yet. Save in-game Touch settings first."));
+                return;
+            }
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("text/plain");
+            intent.putExtra(Intent.EXTRA_TITLE, "liberty-touch-layout.ini");
+            startActivityForResult(intent, REQUEST_TOUCH_EXPORT);
+        });
+        importLayout.setOnClickListener(v -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQUEST_TOUCH_IMPORT);
+        });
+        tuning.addView(ioRow, matchWrap(dp(8)));
+        LinearLayout xhynTuning = new LinearLayout(this);
+        xhynTuning.setOrientation(LinearLayout.VERTICAL);
+        panel.addView(xhynTuning, matchWrap(dp(6)));
+        Button openTouchEditor = button(tr("自由拖拽自定义按键布局（全屏预览）",
+                "Customize touch layout (drag & drop preview)"), true);
+        xhynTuning.addView(openTouchEditor, matchWrap(dp(6)));
+        RadioGroup xhynMove = optionChoice(xhynTuning, tr("XHYN 移动摇杆模式", "XHYN movement stick"),
+                XHYN_MOVE_MODES,
+                new String[]{tr("固定（默认）", "Fixed (default)"),
+                        tr("浮动", "Floating"),
+                        tr("隐形", "Invisible")},
+                cfg.get("gta4_touch_move_mode") != null ? cfg.get("gta4_touch_move_mode") : "fixed",
+                XHYN_MOVE_ID);
+        RadioGroup xhynCam = optionChoice(xhynTuning, tr("XHYN 视角控制方式", "XHYN camera mode"),
+                XHYN_CAM_MODES,
+                new String[]{tr("划屏转视角（默认）", "Swipe screen (default)"),
+                        tr("右侧摇杆", "Right stick")},
+                cfg.get("gta4_touch_camera") != null ? cfg.get("gta4_touch_camera") : "swipe",
+                XHYN_CAM_ID);
+        android.widget.CheckBox xhynAimHold = styledCheck(
+                tr("长按瞄准锁定（0.4 秒）", "Long-hold aim lock (0.4s)"),
+                tr("XHYN 原版瞄准锁定：长按瞄准键 0.4 秒松手保持瞄准，再次轻点解锁。",
+                        "XHYN aim hold lock: hold Aim 0.4s to latch, tap again to unlock."),
+                !"false".equals(cfg.get("gta4_touch_aim_hold_lock")));
+        xhynTuning.addView(xhynAimHold, matchWrap(dp(4)));
+        android.widget.CheckBox xhynHints = styledCheck(
+                tr("显示 Xbox 按键角标（A/B/X/Y/LT/RT）", "Show Xbox button hints"),
+                tr("在图标旁显示对应手柄键名。", "Show Xbox button names beside icons."),
+                !"false".equals(cfg.get("gta4_touch_button_hints")));
+        xhynTuning.addView(xhynHints, matchWrap(dp(4)));
+        android.widget.CheckBox xhynOutline = styledCheck(
+                tr("显示按键圆形外框", "Show button circle outlines"),
+                tr("为图标按键绘制圆形外框。", "Draw circular outline rings around buttons."),
+                !"false".equals(cfg.get("gta4_touch_icon_outline")));
+        xhynTuning.addView(xhynOutline, matchWrap(dp(4)));
+        android.widget.SeekBar xhynScale = touchSlider(xhynTuning, cfg, "gta4_touch_gamepad_scale_pct",
+                tr("按键整体缩放（%）", "Overall button scale (%)"), 65, 150);
+        if (cfg.get("gta4_touch_gamepad_scale") != null) {
+            try {
+                int sp = (int) Math.round(Double.parseDouble(cfg.get("gta4_touch_gamepad_scale")) * 100.0);
+                xhynScale.setProgress(Math.max(65, Math.min(150, sp)));
+            } catch (NumberFormatException ignored) {}
+        }
+        android.widget.SeekBar xhynSwipe = touchSlider(xhynTuning, cfg, "gta4_touch_swipe_sensitivity_pct",
+                tr("划屏镜头灵敏度", "Swipe camera sensitivity"), 20, 300);
+        if (cfg.get("gta4_touch_swipe_sensitivity") != null) {
+            try {
+                int p = (int) Math.round(Double.parseDouble(cfg.get("gta4_touch_swipe_sensitivity")) * 100.0);
+                xhynSwipe.setProgress(Math.max(20, Math.min(300, p)));
+            } catch (NumberFormatException ignored) {}
+        }
+        openTouchEditor.setOnClickListener(v -> {
+            ArgsConfig pre = new ArgsConfig();
+            pre.setOrRemove("gta4_touch_layout", "liberty");
+            pre.setOrRemove("touch_controls", checkedChoice(mode, TOUCH_MODES, TOUCH_MODE_ID));
+            pre.setOrRemove("gta4_touch_move_mode", checkedChoice(xhynMove, XHYN_MOVE_MODES, XHYN_MOVE_ID));
+            pre.setOrRemove("gta4_touch_camera", checkedChoice(xhynCam, XHYN_CAM_MODES, XHYN_CAM_ID));
+            pre.setOrRemove("gta4_touch_aim_hold_lock", Boolean.toString(xhynAimHold.isChecked()));
+            pre.setOrRemove("gta4_touch_button_hints", Boolean.toString(xhynHints.isChecked()));
+            pre.setOrRemove("gta4_touch_icon_outline", Boolean.toString(xhynOutline.isChecked()));
+            pre.setOrRemove("gta4_touch_gamepad_scale",
+                    String.format(Locale.US, "%.2f", xhynScale.getProgress() / 100.0));
+            pre.setOrRemove("gta4_touch_swipe_sensitivity",
+                    String.format(Locale.US, "%.2f", xhynSwipe.getProgress() / 100.0));
+            pre.save();
+            refreshSettingsSummary();
+            Intent editorIntent = new Intent(this, TouchEditorActivity.class);
+            editorIntent.putExtra(TouchEditorActivity.EXTRA_CONTEXT, 0);
+            startActivity(editorIntent);
+        });
+
+        Runnable updateHelp = () -> {
+            String curLayout = checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID);
+            boolean mobile = "context".equals(curLayout);
+            boolean xhyn = "liberty".equals(curLayout);
+            tuning.setVisibility(mobile ? View.VISIBLE : View.GONE);
+            xhynTuning.setVisibility(xhyn ? View.VISIBLE : View.GONE);
+            if ("off".equals(checkedChoice(mode, TOUCH_MODES, TOUCH_MODE_ID))) {
+                help.setText(tr("触屏按键将隐藏。使用触屏游玩时，请选择自动或始终显示。",
+                        "Controls will be hidden. Select Auto or Always to play by touch."));
+            } else if (xhyn) {
+                help.setText(tr("直接采用 XHYN IV-recomp 的 Liberty 触控引擎：按步行/驾车/摩托/直升机/手机/菜单自动切换，长按左上角暂停键 1.5 秒打开局内自由拖动与缩放编辑器。",
+                        "Direct XHYN IV-recomp Liberty touch overlay: switches per context. Hold Pause for 1.5s in-game to drag, resize, hide and save buttons."));
+            } else if (mobile) {
+                help.setText(tr("左侧控制移动，滑动空白处转视角。按住奔跑、瞄准或开火也能滑动转视角。点小地图暂停。下滑可调灵敏度。",
+                        "Move on the left. Swipe empty space or drag Run, Aim or Fire to look around. "
+                        + "Tap the minimap to pause. Scroll for sensitivity."));
+            } else {
+                help.setText(tr("保留双摇杆、方向键和 Xbox 按键。想减少屏幕上的按键，可以试试智能触控或 XHYN 触控。",
+                        "Two sticks, a D-pad and Xbox buttons. Try Mobile or XHYN Mobile for context-sensitive actions."));
+            }
+        };
+        layout.setOnCheckedChangeListener((group, id) -> updateHelp.run());
+        mode.setOnCheckedChangeListener((group, id) -> updateHelp.run());
+        updateHelp.run();
+
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setView(scroll)
+                .setNegativeButton(tr("取消", "Cancel"), null)
+                .setPositiveButton(tr("保存", "Save"), null)
+                .show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            ArgsConfig latest = new ArgsConfig();
+            latest.setOrRemove("gta4_touch_layout", checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID));
+            latest.setOrRemove("touch_controls", checkedChoice(mode, TOUCH_MODES, TOUCH_MODE_ID));
+            if ("context".equals(checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID))) {
+                latest.setOrRemove("gta4_touch_steering_buttons", Boolean.toString(arrows.isChecked()));
+                latest.setOrRemove("gta4_touch_symbols", Boolean.toString(symbols.isChecked()));
+                latest.setOrRemove("gta4_touch_aim_lock", aimLock.isChecked() ? "true" : null);
+                String smVal = checkedChoice(stickMode, STICK_MODES, STICK_MODE_ID);
+                latest.setOrRemove("gta4_touch_stick_mode", "auto".equals(smVal) ? null : smVal);
+                latest.setOrRemove("gta4_touch_normalize", Boolean.toString(normalize.isChecked()));
+                latest.setOrRemove("gta4_touch_walk_ms", smooth.isChecked() ? "35" : "0");
+                latest.setOrRemove("android_touch_gyro", checkedChoice(gyro, gyroModes, GYRO_MODE_ID));
+                latest.setOrRemove("android_touch_gyro_pct", Integer.toString(gyroGain.getProgress()));
+                for (int i = 0; i < keys.length; ++i) {
+                    latest.setOrRemove(keys[i], Integer.toString(bars[i].getProgress()));
+                }
+            }
+            if ("liberty".equals(checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID))) {
+                latest.setOrRemove("gta4_touch_move_mode", checkedChoice(xhynMove, XHYN_MOVE_MODES, XHYN_MOVE_ID));
+                latest.setOrRemove("gta4_touch_camera", checkedChoice(xhynCam, XHYN_CAM_MODES, XHYN_CAM_ID));
+                latest.setOrRemove("gta4_touch_aim_hold_lock", Boolean.toString(xhynAimHold.isChecked()));
+                latest.setOrRemove("gta4_touch_button_hints", Boolean.toString(xhynHints.isChecked()));
+                latest.setOrRemove("gta4_touch_icon_outline", Boolean.toString(xhynOutline.isChecked()));
+                latest.setOrRemove("gta4_touch_gamepad_scale",
+                        String.format(Locale.US, "%.2f", xhynScale.getProgress() / 100.0));
+                latest.setOrRemove("gta4_touch_swipe_sensitivity",
+                        String.format(Locale.US, "%.2f", xhynSwipe.getProgress() / 100.0));
+            }
+            if (!latest.save()) {
+                toast(tr("保存 args.txt 失败。", "Failed to save args.txt."));
+                return;
+            }
+            refreshSettingsSummary();
+            dialog.dismiss();
+            toast(tr("按键设置已保存，下次启动游戏生效。", "Touch settings saved for the next game launch."));
+        });
+        dialog.getWindow().setLayout(Math.min(dp(600),
+                (int) (getResources().getDisplayMetrics().widthPixels * 0.92f)),
+                ViewGroup.LayoutParams.WRAP_CONTENT);
+    }
+
+    private void refreshSettingsSummary() {
         if (mGraphicsSummary == null || mDataRoot == null) return;
         ArgsConfig cfg = new ArgsConfig();
+        String rawLayout = cfg.get("gta4_touch_layout");
+        String layout = "liberty".equals(rawLayout) ? tr("XHYN 触控", "XHYN")
+                : ("context".equals(rawLayout) ? tr("智能触控", "Mobile") : "Xbox");
+        mTouchLayout.setText(tr("按键布局 · ", "Touch layout · ") + layout
+                + ("off".equals(cfg.get("touch_controls")) ? tr("（隐藏）", " (hidden)") : ""));
         String res = cfg.get("resolution");
         String upscaler = readUpscalerChoice(cfg);
         String fps = cfg.get("gta4_frame_limit");
         String aa = cfg.get("gta4_native_anti_aliasing");
         String audioQ = cfg.get("audio_maxqframes");
+        String zhFullRaw = cfg.get("zh_full");
+        boolean zhFullOn = !"true".equals(cfg.get("zh_menu_preview"))
+                && (zhFullRaw != null ? "true".equals(zhFullRaw) : (isZh() && hasZhFullAsset()));
         mGraphicsSummary.setText(join(
                 res != null ? res : tr("默认分辨率", "Default res"),
                 formatUpscalerShort(upscaler),
@@ -1862,6 +2400,8 @@ public class LauncherActivity extends Activity {
                         : tr("默认帧率", "Default FPS"),
                 aa != null ? "AA: " + aa.toUpperCase(Locale.ROOT) : null,
                 audioQ != null ? tr("音频队列 ", "AudioQ ") + audioQ : null,
+                zhFullOn ? tr("中文全量", "ZH Full") : null,
+                "true".equals(cfg.get("android_phone_vibration")) ? tr("手机震动", "Phone Vib") : null,
                 getPreferences(MODE_PRIVATE).getBoolean(LibertyActivity.EXTRA_TRAINER, false)
                         ? tr("修改器", "Trainer") : null));
     }
@@ -1930,9 +2470,10 @@ public class LauncherActivity extends Activity {
         presets.addView(presetDefault, p3);
         panel.addView(presets, matchWrap(dp(6)));
 
+        boolean zhMenuChecked = "true".equals(cfg.get("zh_menu_preview"));
         android.widget.CheckBox zhMenu = styledCheck("中文菜单试验",
                 "仅替换本体的「游戏」「新游戏」和「开始」。使用原版游戏文件，下次启动生效。",
-                "true".equals(cfg.get("zh_menu_preview")));
+                zhMenuChecked);
         try (InputStream pack = getAssets().open("Resources/zh_menu.bin")) {
             panel.addView(zhMenu, matchWrap(dp(8)));
         } catch (IOException absent) {
@@ -1940,15 +2481,37 @@ public class LauncherActivity extends Activity {
         }
 
         // Full Chinese pack: menus, subtitles, key-based translation. Uses the
-        // original USA RPF/XEX; the pack is a separate opt-in asset.
+        // original USA RPF/XEX; enabled by default on Chinese system locales.
+        String zhFullRaw = cfg.get("zh_full");
+        boolean zhFullChecked = zhFullRaw != null ? "true".equals(zhFullRaw) : (!zhMenuChecked && isZh());
         android.widget.CheckBox zhFull = styledCheck("中文全量（试验）",
-                "菜单与字幕全量汉化，按原汉化组译文与字形显示。使用原版游戏文件，下次启动生效。",
-                "true".equals(cfg.get("zh_full")));
-        try (InputStream pack = getAssets().open("Resources/zh_full.bin")) {
+                "菜单与字幕全量汉化，按原汉化组译文与字形显示；中文系统默认开启，下次启动生效。",
+                zhFullChecked);
+        if (hasZhFullAsset()) {
             panel.addView(zhFull, matchWrap(dp(8)));
-        } catch (IOException absent) {
+        } else {
             zhFull.setChecked(false);
         }
+        String zhOverlayRaw = cfg.get("gta4_zh_native_overlay");
+        boolean zhOverlayChecked = zhOverlayRaw == null || "true".equals(zhOverlayRaw);
+        android.widget.CheckBox zhOverlay = styledCheck(
+                tr("原生分辨率渲染中文（路线 1）", "Native-resolution Chinese overlay"),
+                tr("在屏幕原生分辨率单独合成未压缩中文字模与高清数字，避免 540p/720p 下发虚；可关闭对比。",
+                        "Renders unshrunk Chinese glyphs and crisp ASCII at physical display resolution above 540p/720p game frames."),
+                zhOverlayChecked);
+        if (hasZhFullAsset() && hasZhOverlayAsset()) {
+            panel.addView(zhOverlay, matchWrap(dp(4)));
+        } else {
+            zhOverlay.setChecked(false);
+        }
+        String subtitlesRaw = cfg.get("gta4_default_subtitles");
+        boolean defaultSubtitlesChecked = subtitlesRaw != null ? "true".equals(subtitlesRaw) : isZh();
+        android.widget.CheckBox defaultSubtitles = styledCheck(
+                tr("中文系统默认开启游戏字幕", "Default subtitles ON for Chinese"),
+                tr("若存档中未单独保存过字幕开关，进入游戏时自动开启对话字幕。",
+                        "Turns on dialogue subtitles by default when no subtitle preference is saved in profile."),
+                defaultSubtitlesChecked);
+        panel.addView(defaultSubtitles, matchWrap(dp(4)));
         zhMenu.setOnCheckedChangeListener((b, on) -> { if (on) zhFull.setChecked(false); });
         zhFull.setOnCheckedChangeListener((b, on) -> { if (on) zhMenu.setChecked(false); });
 
@@ -1985,14 +2548,58 @@ public class LauncherActivity extends Activity {
         String curDensity = cfg.get("gta4_traffic_density_scale");
         RadioGroup densityGroup = optionChoice(panel, tr("车辆与行人密度", "Traffic & Pedestrian Density"),
                 DENSITY_VALUES, densityLabels(), curDensity != null ? curDensity : "0.4", 3500);
+        String curRefl = cfg.get("gta4_reflection_resolution");
+        RadioGroup reflGroup = optionChoice(panel, tr("反射分辨率", "Reflection Resolution"),
+                REFL_RES_VALUES, reflResLabels(), curRefl != null ? curRefl : "original", 4100);
+        String curCompileThreads = cfg.get("gta4_native_pipeline_compile_threads");
+        RadioGroup compileThreadsGroup = optionChoice(panel,
+                tr("后台管线编译线程", "Background Pipeline Compile Threads"),
+                COMPILE_THREADS_VALUES, compileThreadsLabels(),
+                curCompileThreads != null ? curCompileThreads : "1", 4200);
+        android.widget.CheckBox prewarm = styledCheck(
+                tr("启动时预热常用着色器（实验）", "Preload frequent shaders at startup (experimental)"),
+                tr("根据之前游玩记录预热，可能延长启动时间。首次运行没有记录时跳过。",
+                        "Uses previous runs and can increase startup time. Skipped without a cache."),
+                "true".equals(cfg.get("gta4_native_startup_prewarm")));
+        panel.addView(prewarm, matchWrap(dp(4)));
+        android.widget.CheckBox diskCache = styledCheck(
+                tr("缓存已解码的纹理（实验）", "Cache decoded textures (experimental)"),
+                tr("最多约 256 MB。仅用于部分 CPU 解码纹理。存储较慢时建议关闭。",
+                        "Up to 256 MB for selected CPU-decoded textures. Leave off on slow storage."),
+                "true".equals(cfg.get("gta4_native_converted_texture_disk_cache")));
+        panel.addView(diskCache, matchWrap(dp(4)));
         String curAudioQ = cfg.get("audio_maxqframes");
         RadioGroup audioQGroup = optionChoice(panel, tr("音频缓冲队列深度（音画延迟）",
                 "Audio Queue Depth (Latency)"), AUDIO_Q_VALUES, audioQLabels(),
                 curAudioQ != null ? curAudioQ : "auto", 3600);
+        android.widget.CheckBox adaptiveAudio = styledCheck(
+                tr("自适应音频恢复（实验）", "Adaptive audio recovery (experimental)"),
+                tr("断音后动态等待约 11–32 ms 缓冲再恢复，减少连续杂音（默认关闭，便于对照测试）。",
+                        "Holds ~11–32 ms recovery cushion after underruns to avoid buzz loops (off by default)."),
+                "true".equals(cfg.get("audio_adaptive_rebuffer")));
+        panel.addView(adaptiveAudio, matchWrap(dp(4)));
         String curFontScale = cfg.get("gta4_zh_font_scale");
         RadioGroup fontScaleGroup = optionChoice(panel, tr("中文与字幕字体大小",
                 "Chinese & Subtitle Font Size"), FONT_SCALE_VALUES, fontScaleLabels(),
                 curFontScale != null ? curFontScale : "1.0", 3700);
+
+        TextView vibHeading = text(tr("手柄与震动", "Controller & Vibration"), 15, R.color.picker_text);
+        vibHeading.setTypeface(Typeface.DEFAULT_BOLD);
+        panel.addView(vibHeading, matchWrap(dp(12)));
+
+        android.widget.CheckBox controllerVibCheck = styledCheck(
+                tr("手柄双震动马达", "Controller dual-motor vibration"),
+                tr("启用蓝牙手柄左右双马达震动反馈（SDL Haptic 与 Android VibratorManager）。",
+                        "Enables dual-motor controller rumble via SDL Haptic & Android VibratorManager."),
+                !"false".equals(cfg.get("input_controller_vibration")));
+        panel.addView(controllerVibCheck, matchWrap(dp(4)));
+
+        android.widget.CheckBox phoneVibCheck = styledCheck(
+                tr("手机震动", "Phone vibration"),
+                tr("游戏触发震动反馈时同步震动手机本体（默认关闭，触屏游玩时可手动开启）。",
+                        "Uses phone vibrator on game rumble events (OFF by default; useful for touch play)."),
+                "true".equals(cfg.get("android_phone_vibration")));
+        panel.addView(phoneVibCheck, matchWrap(dp(2)));
 
         boolean osdOn = !"false".equals(cfg.get("osd"));
         android.widget.CheckBox osdCheck = styledCheck(
@@ -2053,6 +2660,12 @@ public class LauncherActivity extends Activity {
                         "Detailed diagnostic logs in logcat (uncheck for lower overhead during play)."),
                 verboseLog);
         panel.addView(verboseCheck, matchWrap(dp(4)));
+        android.widget.CheckBox hitchLog = styledCheck(
+                tr("卡顿诊断记录（最近 16 次）", "Hitch diagnostics log (recent 16)"),
+                tr("帧间隔超过 50 ms 时记录各阶段耗时，并在退出时汇总最近 16 次卡顿。",
+                        "Logs stage breakdown when frame interval exceeds 50 ms and summarizes the last 16 hitches."),
+                "true".equals(cfg.get("gta4_native_hitch_log")));
+        panel.addView(hitchLog, matchWrap(dp(4)));
 
         preset8s.setOnClickListener(v -> {
             selectOption(resGroup, RES_VALUES, "900p", 3000);
@@ -2085,10 +2698,16 @@ public class LauncherActivity extends Activity {
             selectOption(fpsGroup, FPS_VALUES, "auto", 3300);
             selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
             selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            selectOption(reflGroup, REFL_RES_VALUES, "original", 4100);
+            selectOption(compileThreadsGroup, COMPILE_THREADS_VALUES, "1", 4200);
+            prewarm.setChecked(false);
+            diskCache.setChecked(false);
             selectOption(audioQGroup, AUDIO_Q_VALUES, "auto", 3600);
+            adaptiveAudio.setChecked(false);
             osdCheck.setChecked(true);
             thermalCheck.setChecked(false);
             verboseCheck.setChecked(false);
+            hitchLog.setChecked(false);
         });
 
         ScrollView scroll = new ScrollView(this);
@@ -2169,8 +2788,17 @@ public class LauncherActivity extends Activity {
             cfg.setOrRemove("gta4_ped_density_scale", densVal);
             cfg.setOrRemove("gta4_scenario_ped_density_scale", densVal);
 
+            String reflVal = checkedChoice(reflGroup, REFL_RES_VALUES, 4100);
+            cfg.setOrRemove("gta4_reflection_resolution", "original".equals(reflVal) ? null : reflVal);
+            String compileThreadsVal = checkedChoice(compileThreadsGroup, COMPILE_THREADS_VALUES, 4200);
+            cfg.setOrRemove("gta4_native_pipeline_compile_threads",
+                    "1".equals(compileThreadsVal) ? null : compileThreadsVal);
+            cfg.setOrRemove("gta4_native_startup_prewarm", prewarm.isChecked() ? "true" : null);
+            cfg.setOrRemove("gta4_native_converted_texture_disk_cache", diskCache.isChecked() ? "true" : null);
             String audioQVal = checkedChoice(audioQGroup, AUDIO_Q_VALUES, 3600);
             cfg.setOrRemove("audio_maxqframes", "auto".equals(audioQVal) ? null : audioQVal);
+            cfg.setOrRemove("audio_adaptive_rebuffer", adaptiveAudio.isChecked() ? "true" : null);
+            cfg.setOrRemove("gta4_native_hitch_log", hitchLog.isChecked() ? "true" : null);
             String fontScaleVal = checkedChoice(fontScaleGroup, FONT_SCALE_VALUES, 3700);
             cfg.setOrRemove("gta4_zh_font_scale", "1.0".equals(fontScaleVal) ? null : fontScaleVal);
 
@@ -2183,7 +2811,23 @@ public class LauncherActivity extends Activity {
             cfg.setOrRemove("osd_audio", osdAudioCheck.isChecked() ? null : "false");
             cfg.setOrRemove("osd_root_gpu", osdRootGpuCheck.isChecked() ? "true" : null);
             cfg.setOrRemove("zh_menu_preview", zhMenu.isChecked() ? "true" : null);
-            cfg.setOrRemove("zh_full", zhFull.isChecked() ? "true" : null);
+            if (zhFull.isChecked()) {
+                cfg.setOrRemove("zh_full", "true");
+            } else {
+                cfg.setOrRemove("zh_full", isZh() ? "false" : null);
+            }
+            if (defaultSubtitles.isChecked()) {
+                cfg.setOrRemove("gta4_default_subtitles", isZh() ? null : "true");
+            } else {
+                cfg.setOrRemove("gta4_default_subtitles", isZh() ? "false" : null);
+            }
+            if (hasZhOverlayAsset()) {
+                cfg.setOrRemove("gta4_zh_native_overlay", zhOverlay.isChecked() ? null : "false");
+            }
+            cfg.setOrRemove("input_controller_vibration",
+                    controllerVibCheck.isChecked() ? null : "false");
+            cfg.setOrRemove("android_phone_vibration",
+                    phoneVibCheck.isChecked() ? "true" : null);
             boolean thermal = thermalCheck.isChecked();
             cfg.setOrRemove("android_perf_hint", thermal ? "true" : "false");
             cfg.setOrRemove("android_thermal_guard", thermal ? "true" : "false");
@@ -2202,7 +2846,7 @@ public class LauncherActivity extends Activity {
                 getPreferences(MODE_PRIVATE).edit()
                         .putBoolean(LibertyActivity.EXTRA_TRAINER, trainer.isChecked())
                         .putBoolean(LibertyActivity.EXTRA_QUICK_RESUME, quickResume.isChecked()).apply();
-                refreshGraphicsSummary();
+                refreshSettingsSummary();
                 toast(tr("设置已保存至 args.txt。", "Graphics settings saved to args.txt."));
             } else {
                 toast(tr("保存 args.txt 失败。", "Failed to save args.txt."));
@@ -2258,6 +2902,500 @@ public class LauncherActivity extends Activity {
     private static String checkedChoice(RadioGroup group, String[] values, int idBase) {
         int index = group.getCheckedRadioButtonId() - idBase;
         return index >= 0 && index < values.length ? values[index] : values[0];
+    }
+
+    private boolean hasZhFullAsset() {
+        try (InputStream ignored = getAssets().open("Resources/zh_full.bin")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    private boolean hasZhOverlayAsset() {
+        try (InputStream ignored = getAssets().open("Resources/zh_overlay.bin")) {
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    // --------------------------------------------------------- save manager
+
+    private void showSaveManager() {
+        if (mDataRoot == null) {
+            toast(tr("数据目录尚未准备就绪。", "Data folder is not ready yet."));
+            return;
+        }
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        mSaveManagerDialog = dialog;
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        card.setBackground(rounded(color(R.color.picker_card), dp(10)));
+
+        TextView title = text(tr("存档管理（导入 / 导出）", "Save Manager (Import / Export)"), 18,
+                R.color.picker_text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        TextView desc = text(tr(
+                "支持本体与 DLC（TLAD / TBoGT）存档可视化管理。仅导出存档数据、缩略图与 header，"
+                        + "自动剔除账号身份、成就与个人配置；导入时会自动适配本机 XUID 并备份将被覆盖的存档。",
+                "Manages Base / TLAD / TBoGT saves with thumbnails. Exports save payloads, "
+                        + "thumbnails, and headers only (excludes profile identity, achievements, and config). "
+                        + "Imports adapt XUID and auto-backup any overwritten slot."),
+                12, R.color.picker_muted);
+        card.addView(desc, matchWrap(dp(4)));
+
+        mSaveTargetXuidView = text("", 12, R.color.picker_text);
+        card.addView(mSaveTargetXuidView, matchWrap(dp(6)));
+
+        LinearLayout topActions = new LinearLayout(this);
+        topActions.setOrientation(LinearLayout.HORIZONTAL);
+        mSaveExportAllBtn = button(tr("全部导出备份 (.zip)", "Export All (.zip)"), false);
+        Button importBtn = button(tr("导入存档 (.zip)", "Import Save (.zip)"), true);
+        LinearLayout.LayoutParams expParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        LinearLayout.LayoutParams impParams = new LinearLayout.LayoutParams(0, dp(42), 1f);
+        impParams.leftMargin = dp(10);
+        topActions.addView(mSaveExportAllBtn, expParams);
+        topActions.addView(importBtn, impParams);
+        card.addView(topActions, matchWrap(dp(10)));
+
+        mSaveListContainer = new LinearLayout(this);
+        mSaveListContainer.setOrientation(LinearLayout.VERTICAL);
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(mSaveListContainer);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout bottom = new LinearLayout(this);
+        bottom.setOrientation(LinearLayout.HORIZONTAL);
+        bottom.setGravity(Gravity.END);
+        Button close = button(tr("关闭", "Close"), false);
+        bottom.addView(close, new LinearLayout.LayoutParams(dp(120), dp(42)));
+        card.addView(bottom, matchWrap(dp(10)));
+
+        importBtn.setOnClickListener(v -> launchSaveImportPicker());
+        close.setOnClickListener(v -> dialog.dismiss());
+        dialog.setOnDismissListener(d -> {
+            if (mSaveManagerDialog == dialog) {
+                mSaveManagerDialog = null;
+                mSaveListContainer = null;
+                mSaveTargetXuidView = null;
+                mSaveExportAllBtn = null;
+            }
+        });
+
+        dialog.setContentView(card);
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            window.setLayout(Math.min(dp(640), (int) (metrics.widthPixels * 0.92f)),
+                    (int) (metrics.heightPixels * 0.90f));
+        }
+        dialog.show();
+        refreshSaveManagerList();
+    }
+
+    private void refreshSaveManagerList() {
+        if (mSaveListContainer == null || mDataRoot == null) return;
+        final LinearLayout listView = mSaveListContainer;
+        final TextView xuidView = mSaveTargetXuidView;
+        final Button exportAllBtn = mSaveExportAllBtn;
+
+        listView.removeAllViews();
+        listView.addView(text(tr("正在扫描存档...", "Scanning saves..."), 13, R.color.picker_muted),
+                matchWrap(dp(12)));
+
+        new Thread(() -> {
+            List<SaveManager.SaveSlotInfo> saves = SaveManager.listSaves(mDataRoot);
+            String targetXuid = SaveManager.resolveTargetXuid(mDataRoot);
+            List<String> xuids = SaveManager.listXuids(mDataRoot);
+            boolean multiXuid = xuids.size() > 1;
+            List<android.graphics.Bitmap> thumbs = new ArrayList<>(saves.size());
+            for (SaveManager.SaveSlotInfo s : saves) {
+                thumbs.add(s.loadThumbnail());
+            }
+            mMain.post(() -> {
+                if (mSaveListContainer != listView) return;
+                listView.removeAllViews();
+                if (xuidView != null) {
+                    xuidView.setText(tr("当前导入目标 XUID：", "Import target XUID: ") + targetXuid
+                            + (saves.isEmpty() ? ""
+                            : tr("  ·  共 " + saves.size() + " 个存档",
+                                 "  ·  " + saves.size() + " save(s)")));
+                }
+                if (exportAllBtn != null) {
+                    exportAllBtn.setEnabled(!saves.isEmpty());
+                    exportAllBtn.setOnClickListener(v -> launchSaveExportPicker(
+                            saves, "GTA4-Saves-Backup-" + saveDateStamp() + ".zip"));
+                }
+                if (saves.isEmpty()) {
+                    TextView empty = text(tr(
+                            "尚未检测到本地存档（saves/<XUID>/545407F2/00000001/）。\n"
+                                    + "你可以先启动游戏存档，或点击上方「导入存档 (.zip)」直接导入他人或旧设备备份。",
+                            "No saves found under saves/<XUID>/545407F2/00000001/.\n"
+                                    + "Play to create a save or tap Import Save (.zip) above."),
+                            13, R.color.picker_muted);
+                    empty.setPadding(dp(8), dp(14), dp(8), dp(14));
+                    listView.addView(empty, matchWrap(dp(8)));
+                    return;
+                }
+                java.text.SimpleDateFormat df = new java.text.SimpleDateFormat(
+                        "yyyy-MM-dd HH:mm", Locale.getDefault());
+                for (int i = 0; i < saves.size(); ++i) {
+                    SaveManager.SaveSlotInfo slot = saves.get(i);
+                    android.graphics.Bitmap thumb = thumbs.get(i);
+
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setPadding(dp(10), dp(10), dp(10), dp(10));
+                    row.setBackground(rounded(0xFF21262D, dp(8)));
+
+                    ImageView img = new ImageView(this);
+                    img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    img.setBackgroundColor(0xFF12161C);
+                    if (thumb != null) {
+                        img.setImageBitmap(thumb);
+                    }
+                    LinearLayout.LayoutParams imgParams = new LinearLayout.LayoutParams(dp(96), dp(54));
+                    row.addView(img, imgParams);
+
+                    LinearLayout infoCol = new LinearLayout(this);
+                    infoCol.setOrientation(LinearLayout.VERTICAL);
+                    TextView nameView = text(slot.displayName, 14, R.color.picker_text);
+                    nameView.setTypeface(Typeface.DEFAULT_BOLD);
+                    infoCol.addView(nameView);
+
+                    String meta = slot.slotName + "  ·  " + slot.episodeTag
+                            + "  ·  " + formatSize(slot.payloadBytes)
+                            + "\n" + df.format(new java.util.Date(slot.modifiedMs))
+                            + (multiXuid ? ("  ·  XUID " + slot.xuid) : "")
+                            + (slot.hasHeader ? "" : tr("  ·  [缺少 .header]", "  ·  [missing .header]"));
+                    infoCol.addView(text(meta, 11, slot.hasHeader ? R.color.picker_muted : R.color.picker_error),
+                            matchWrap(dp(2)));
+                    LinearLayout.LayoutParams infoParams = new LinearLayout.LayoutParams(
+                            0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                    infoParams.leftMargin = dp(12);
+                    infoParams.rightMargin = dp(10);
+                    row.addView(infoCol, infoParams);
+
+                    Button exportOne = button(tr("导出", "Export"), false);
+                    exportOne.setEnabled(slot.hasHeader);
+                    exportOne.setOnClickListener(v -> launchSaveExportPicker(
+                            java.util.Collections.singletonList(slot),
+                            "GTA4-" + slot.slotName + "-" + saveDateStamp() + ".zip"));
+                    row.addView(exportOne, new LinearLayout.LayoutParams(dp(76), dp(38)));
+
+                    listView.addView(row, matchWrap(dp(8)));
+                }
+            });
+        }, "SaveScan").start();
+    }
+
+    private static String saveDateStamp() {
+        return new java.text.SimpleDateFormat("yyyyMMdd-HHmm", Locale.US).format(new java.util.Date());
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchSaveExportPicker(List<SaveManager.SaveSlotInfo> slots, String suggestedName) {
+        if (slots == null || slots.isEmpty()) return;
+        mPendingSaveExportSlots = slots;
+        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("application/zip");
+        intent.putExtra(Intent.EXTRA_TITLE, suggestedName);
+        try {
+            startActivityForResult(intent, REQUEST_SAVE_EXPORT);
+        } catch (Exception e) {
+            mPendingSaveExportSlots = null;
+            toast(tr("当前设备没有可用的文件保存器。", "No document creator is available on this device."));
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void launchSaveImportPicker() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] {
+                "application/zip", "application/x-zip-compressed", "application/octet-stream"});
+        try {
+            startActivityForResult(intent, REQUEST_SAVE_IMPORT);
+        } catch (Exception e) {
+            toast(tr("当前设备没有可用的文件选择器。", "No file picker is available on this device."));
+        }
+    }
+
+    private String appVersionName() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+            return "";
+        }
+    }
+
+    private void exportSavesToUri(Uri uri, List<SaveManager.SaveSlotInfo> slots) {
+        setBusy(true, tr("正在打包导出存档...", "Exporting save backup..."));
+        new Thread(() -> {
+            String err = null;
+            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) throw new IOException("cannot open output stream");
+                SaveManager.exportToZip(slots, out, appVersionName());
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "save export failed", e);
+                err = e.getMessage();
+            }
+            final String finalErr = err;
+            mMain.post(() -> {
+                setBusy(false, null);
+                if (finalErr == null) {
+                    toast(tr("已导出 " + slots.size() + " 个存档（已自动剔除账号身份与配置）。",
+                            "Exported " + slots.size() + " save(s) without profile identity or config."));
+                } else {
+                    toast(tr("导出失败：", "Export failed: ") + finalErr);
+                }
+            });
+        }, "SaveExport").start();
+    }
+
+    private void inspectSaveImportUri(Uri uri) {
+        setBusy(true, tr("正在校验存档压缩包...", "Validating save archive..."));
+        new Thread(() -> {
+            SaveManager.ImportPlan plan = null;
+            String err = null;
+            try (InputStream in = getContentResolver().openInputStream(uri)) {
+                if (in == null) throw new IOException("cannot open archive");
+                plan = SaveManager.inspectImportZip(in);
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "save inspect failed", e);
+                err = e.getMessage();
+            }
+            final SaveManager.ImportPlan finalPlan = plan;
+            final String finalErr = err;
+            mMain.post(() -> {
+                setBusy(false, null);
+                if (finalPlan != null) {
+                    showImportPlanDialog(finalPlan);
+                } else {
+                    new AlertDialog.Builder(this)
+                            .setTitle(tr("存档校验失败", "Invalid save archive"))
+                            .setMessage(tr("无法导入该文件：\n", "Cannot import this archive:\n")
+                                    + (finalErr != null ? finalErr : "unknown error")
+                                    + tr("\n\n仅支持本移植版导出的 Xbox 360 存档 ZIP（含存档主体与 .header）。",
+                                         "\n\nOnly LibertyRecomp Xbox 360 save ZIPs with valid .header files are supported."))
+                            .setPositiveButton(tr("确定", "OK"), null)
+                            .show();
+                }
+            });
+        }, "SaveInspect").start();
+    }
+
+    private void showImportPlanDialog(SaveManager.ImportPlan plan) {
+        String targetXuid = SaveManager.resolveTargetXuid(mDataRoot);
+        List<SaveManager.SaveSlotInfo> currentSaves = SaveManager.listSaves(mDataRoot);
+        Map<String, SaveManager.SaveSlotInfo> occupied = new LinkedHashMap<>();
+        for (SaveManager.SaveSlotInfo cur : currentSaves) {
+            if (cur.xuid.equalsIgnoreCase(targetXuid)) {
+                occupied.put(cur.slotName, cur);
+            }
+        }
+
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
+        card.setBackground(rounded(color(R.color.picker_card), dp(10)));
+
+        TextView title = text(tr("确认导入存档", "Confirm Save Import"), 18, R.color.picker_text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        card.addView(text(tr(
+                "已通过完整性校验，共 " + plan.slots.size() + " 个存档；将自动适配当前 XUID (" + targetXuid + ")。",
+                "Validated " + plan.slots.size() + " save(s). Adapting to XUID " + targetXuid + "."),
+                12, R.color.picker_muted), matchWrap(dp(4)));
+
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+
+        final RadioGroup targetSlotGroup;
+        final String[] targetSlotValues;
+
+        if (plan.slots.size() == 1) {
+            SaveManager.ArchiveSlot only = plan.slots.get(0);
+            LinearLayout preview = new LinearLayout(this);
+            preview.setOrientation(LinearLayout.HORIZONTAL);
+            preview.setGravity(Gravity.CENTER_VERTICAL);
+            preview.setPadding(dp(10), dp(10), dp(10), dp(10));
+            preview.setBackground(rounded(0xFF21262D, dp(8)));
+
+            ImageView img = new ImageView(this);
+            img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            img.setBackgroundColor(0xFF12161C);
+            android.graphics.Bitmap bmp = only.decodeThumbnail();
+            if (bmp != null) img.setImageBitmap(bmp);
+            preview.addView(img, new LinearLayout.LayoutParams(dp(96), dp(54)));
+
+            LinearLayout metaCol = new LinearLayout(this);
+            metaCol.setOrientation(LinearLayout.VERTICAL);
+            TextView dname = text(only.header.displayName.isEmpty()
+                    ? only.slotName : only.header.displayName, 14, R.color.picker_text);
+            dname.setTypeface(Typeface.DEFAULT_BOLD);
+            metaCol.addView(dname);
+            metaCol.addView(text(only.slotName + " · " + only.episodeTag + " · "
+                    + formatSize(only.payloadBytes.length), 12, R.color.picker_muted), matchWrap(dp(2)));
+            LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            mp.leftMargin = dp(12);
+            preview.addView(metaCol, mp);
+            content.addView(preview, matchWrap(dp(8)));
+
+            List<String> choiceLabels = SaveManager.buildTargetSlotChoices(
+                    mDataRoot, targetXuid, only.slotName, isZh());
+            targetSlotValues = new String[choiceLabels.size()];
+            for (int i = 0; i < choiceLabels.size(); ++i) {
+                targetSlotValues[i] = SaveManager.extractSlotFromChoiceLabel(choiceLabels.get(i));
+            }
+            targetSlotGroup = optionChoice(
+                    content,
+                    tr("选择导入到的目标槽位", "Select target save slot"),
+                    targetSlotValues,
+                    choiceLabels.toArray(new String[0]),
+                    only.slotName,
+                    5000);
+
+            TextView warnView = text("", 12, R.color.picker_error);
+            Runnable updateWarn = () -> {
+                String chosen = checkedChoice(targetSlotGroup, targetSlotValues, 5000);
+                if (occupied.containsKey(chosen)) {
+                    warnView.setText(tr(
+                            "注意：目标槽位 " + chosen + " 已有存档，导入前将自动备份到 LibertyRecomp/save_backups/。",
+                            "Note: " + chosen + " is occupied and will be auto-backed up before overwrite."));
+                    warnView.setVisibility(View.VISIBLE);
+                } else {
+                    warnView.setVisibility(View.GONE);
+                }
+            };
+            targetSlotGroup.setOnCheckedChangeListener((g, id) -> updateWarn.run());
+            updateWarn.run();
+            content.addView(warnView, matchWrap(dp(6)));
+        } else {
+            targetSlotGroup = null;
+            targetSlotValues = null;
+            int overwriteCount = 0;
+            for (SaveManager.ArchiveSlot slot : plan.slots) {
+                if (occupied.containsKey(slot.slotName)) overwriteCount++;
+                LinearLayout row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(8), dp(8), dp(8), dp(8));
+                row.setBackground(rounded(0xFF21262D, dp(8)));
+
+                ImageView img = new ImageView(this);
+                img.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                img.setBackgroundColor(0xFF12161C);
+                android.graphics.Bitmap bmp = slot.decodeThumbnail();
+                if (bmp != null) img.setImageBitmap(bmp);
+                row.addView(img, new LinearLayout.LayoutParams(dp(72), dp(42)));
+
+                String label = (slot.header.displayName.isEmpty() ? slot.slotName : slot.header.displayName)
+                        + "\n" + slot.slotName + " · " + slot.episodeTag
+                        + (occupied.containsKey(slot.slotName)
+                           ? tr("（将覆盖，导入前自动备份）", " (will overwrite after auto-backup)")
+                           : tr("（新槽位）", " (new slot)"));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                lp.leftMargin = dp(10);
+                row.addView(text(label, 12, R.color.picker_text), lp);
+                content.addView(row, matchWrap(dp(6)));
+            }
+            if (overwriteCount > 0) {
+                content.addView(text(tr(
+                        "注意：有 " + overwriteCount + " 个现有槽位将被覆盖，覆盖前均会自动备份到 save_backups/。",
+                        "Note: " + overwriteCount + " existing slot(s) will be auto-backed up before overwrite."),
+                        12, R.color.picker_error), matchWrap(dp(8)));
+            }
+        }
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.addView(content);
+        card.addView(scroll, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setOrientation(LinearLayout.HORIZONTAL);
+        buttons.setGravity(Gravity.END);
+        Button cancel = button(tr("取消", "Cancel"), false);
+        Button confirm = button(tr("确认导入", "Import"), true);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(dp(120), dp(44));
+        LinearLayout.LayoutParams okp = new LinearLayout.LayoutParams(dp(140), dp(44));
+        okp.leftMargin = dp(10);
+        buttons.addView(cancel, cp);
+        buttons.addView(confirm, okp);
+        card.addView(buttons, matchWrap(dp(12)));
+
+        cancel.setOnClickListener(v -> dialog.dismiss());
+        confirm.setOnClickListener(v -> {
+            String targetOverride = (targetSlotGroup != null && targetSlotValues != null)
+                    ? checkedChoice(targetSlotGroup, targetSlotValues, 5000)
+                    : null;
+            dialog.dismiss();
+            performSaveImport(targetXuid, plan, targetOverride);
+        });
+
+        dialog.setContentView(card);
+        android.view.Window window = dialog.getWindow();
+        if (window != null) {
+            window.setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
+            android.util.DisplayMetrics metrics = getResources().getDisplayMetrics();
+            window.setLayout(Math.min(dp(600), (int) (metrics.widthPixels * 0.90f)),
+                    (int) (metrics.heightPixels * 0.88f));
+        }
+        dialog.show();
+    }
+
+    private void performSaveImport(String targetXuid, SaveManager.ImportPlan plan,
+                                   String targetSlotOverride) {
+        setBusy(true, tr("正在写入存档（含自动备份与 XUID 适配）...", "Importing saves..."));
+        new Thread(() -> {
+            SaveManager.ImportOutcome outcome = null;
+            String err = null;
+            try {
+                outcome = SaveManager.executeImport(
+                        mDataRoot, targetXuid, plan.slots, targetSlotOverride, appVersionName());
+            } catch (IOException | RuntimeException e) {
+                Log.e(TAG, "save import failed", e);
+                err = e.getMessage();
+            }
+            final SaveManager.ImportOutcome finalOutcome = outcome;
+            final String finalErr = err;
+            mMain.post(() -> {
+                setBusy(false, null);
+                if (finalOutcome != null) {
+                    toast(tr("成功导入 " + finalOutcome.importedCount + " 个存档到 XUID "
+                                    + finalOutcome.targetXuid
+                                    + (finalOutcome.backedUpCount > 0
+                                       ? ("（已自动备份 " + finalOutcome.backedUpCount + " 个原存档）")
+                                       : "") + "。",
+                            "Imported " + finalOutcome.importedCount + " save(s) for XUID "
+                                    + finalOutcome.targetXuid
+                                    + (finalOutcome.backedUpCount > 0
+                                       ? (" (" + finalOutcome.backedUpCount + " backed up)")
+                                       : "") + "."));
+                    refreshSaveManagerList();
+                } else {
+                    toast(tr("导入失败：", "Import failed: ") + finalErr);
+                }
+            });
+        }, "SaveImport").start();
     }
 
     // ------------------------------------------------------------------- play

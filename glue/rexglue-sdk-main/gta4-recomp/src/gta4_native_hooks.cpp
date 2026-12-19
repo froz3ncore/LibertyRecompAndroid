@@ -29,6 +29,8 @@
 #include <rex/graphics/gta4_native/anti_aliasing_policy.h>
 #include <rex/graphics/gta4_native/zh_menu.h>
 #include <rex/graphics/gta4_native/zh_full.h>
+#include <rex/graphics/gta4_native/zh_overlay.h>
+#include "input/context_touch_radar.h"
 #include <rex/graphics/gta4_native/supersampling_policy.h>
 #include <rex/graphics/gta4_native/upscaling_policy.h>
 #include <rex/graphics/video_mode_util.h>
@@ -87,6 +89,10 @@ REXCVAR_DEFINE_BOOL(gta4_native_pixel_snap_fonts, true, "GTA IV/Graphics/Text",
                     "Snap GTA IV font quads to native framebuffer pixels");
 REXCVAR_DEFINE_DOUBLE(gta4_zh_font_scale, 1.0, "GTA IV/Graphics/Text",
                       "Font scale factor for zh_full Chinese UI and subtitles");
+REXCVAR_DEFINE_BOOL(gta4_zh_native_overlay, true, "GTA IV/Graphics/Text",
+                    "Render zh_full Chinese UI and subtitles at native host swapchain resolution");
+REXCVAR_DEFINE_STRING(gta4_zh_native_overlay_mode, "all", "GTA IV/Graphics/Text",
+                      "Native zh_full overlay scope: all, subtitles_help, or off");
 REXCVAR_DEFINE_BOOL(
     gta4_native_light_clear_x890_filler_flag, false, "GTA IV/Diagnostics",
     "Diagnostic-only removal of the authored filler-light flag from apartment bulb x890")
@@ -2542,6 +2548,14 @@ std::string_view GetReflectionResolutionSelection(ReflectionFamily family) {
 
 std::pair<uint32_t, uint32_t> GetReflectionPhysicalExtent(const ReflectionResourceName& resource) {
   const std::string_view selection = GetReflectionResolutionSelection(resource.family);
+  if (selection == "quarter") {
+    return {std::max<uint32_t>(32u, resource.logical_width / 4u),
+            std::max<uint32_t>(32u, resource.logical_height / 4u)};
+  }
+  if (selection == "half") {
+    return {std::max<uint32_t>(32u, resource.logical_width / 2u),
+            std::max<uint32_t>(32u, resource.logical_height / 2u)};
+  }
   if (selection == "original") {
     return {resource.logical_width, resource.logical_height};
   }
@@ -5054,6 +5068,161 @@ static bool BindFontSlot(PPCContext& ctx, uint8_t* base, uint32_t slot) {
   return true;
 }
 
+static bool CanReadGuestRange(uint32_t addr, uint32_t bytes) {
+  auto* kernel = REX_KERNEL_STATE();
+  auto* memory = kernel ? kernel->memory() : nullptr;
+  if (!memory) return false;
+  if (!addr || !bytes || uint64_t(addr) + bytes > uint64_t(UINT32_MAX) + 1) return false;
+  auto* heap = memory->LookupHeap(addr);
+  const uint32_t last = addr + bytes - 1;
+  if (!heap || heap != memory->LookupHeap(last)) return false;
+  const auto access = heap->QueryRangeAccess(addr, last);
+  using rex::memory::PageAccess;
+  return access == PageAccess::kReadOnly || access == PageAccess::kReadWrite ||
+         access == PageAccess::kExecuteReadOnly || access == PageAccess::kExecuteReadWrite;
+}
+
+struct OverlayClipSnapshot {
+  bool has_clip = false;
+  bool menu_clip = false;
+  float x0 = 0.0f;
+  float y0 = 0.0f;
+  float x1 = 1.0f;
+  float y1 = 1.0f;
+  uint32_t device = 0;
+  uint32_t rt0 = 0;
+  uint32_t rt_w = 0;
+  uint32_t rt_h = 0;
+  uint32_t phone_surface = 0;
+  uint32_t vp_obj = 0;
+  uint32_t vp_w = 0;
+  uint32_t vp_h = 0;
+};
+
+static OverlayClipSnapshot CaptureOverlayClipSnapshot(uint8_t* base,
+                                                     uint32_t target_w,
+                                                     uint32_t target_h,
+                                                     uint32_t guest_source,
+                                                     uint32_t batch_start) {
+  OverlayClipSnapshot snap;
+  if (!base || !target_w || !target_h) return snap;
+
+  if (CanReadGuestRange(0x831D4DD0u, 4)) {
+    const uint32_t phone_wrapper = LoadU32(base, 0x831D4DD0u);
+    if (phone_wrapper &&
+        CanReadGuestRange(phone_wrapper + kDeferredWrapperSurfaceOffset, 4)) {
+      snap.phone_surface = LoadU32(base, phone_wrapper + kDeferredWrapperSurfaceOffset);
+    }
+  }
+  if (CanReadGuestRange(kCurrentViewportGlobal, 4)) {
+    snap.vp_obj = LoadU32(base, kCurrentViewportGlobal);
+    if (snap.vp_obj && CanReadGuestRange(snap.vp_obj, 700)) {
+      snap.vp_w = LoadU32(base, snap.vp_obj + 688);
+      snap.vp_h = LoadU32(base, snap.vp_obj + 692);
+    }
+  }
+
+  auto intersect_rect = [&](float rx0, float ry0, float rx1, float ry1) {
+    snap.x0 = std::max(snap.x0, rx0);
+    snap.y0 = std::max(snap.y0, ry0);
+    snap.x1 = std::min(snap.x1, rx1);
+    snap.y1 = std::min(snap.y1, ry1);
+    snap.has_clip = true;
+  };
+
+  if (CanReadGuestRange(kDeferredDeviceGlobal, 4)) {
+    snap.device = LoadU32(base, kDeferredDeviceGlobal);
+  }
+  if (snap.device && CanReadGuestRange(snap.device, 12684)) {
+    snap.rt0 = LoadU32(base, snap.device + kRenderTargetBase * sizeof(uint32_t));
+    if (snap.rt0 && CanReadGuestRange(snap.rt0, 44)) {
+      const SurfaceDescriptor rt_desc = CaptureSurfaceDescriptor(base, snap.rt0);
+      snap.rt_w = rt_desc.width;
+      snap.rt_h = rt_desc.height;
+    }
+
+    const uint32_t ref_w = snap.rt_w ? snap.rt_w : target_w;
+    const uint32_t ref_h = snap.rt_h ? snap.rt_h : target_h;
+    if (ref_w && ref_h) {
+      const uint32_t scissor_en = LoadU32(base, snap.device + 11848);
+      const int32_t api_l = int32_t(LoadU32(base, snap.device + 12668));
+      const int32_t api_t = int32_t(LoadU32(base, snap.device + 12672));
+      const int32_t api_r = int32_t(LoadU32(base, snap.device + 12676));
+      const int32_t api_b = int32_t(LoadU32(base, snap.device + 12680));
+      if (scissor_en != 0 && api_r >= api_l && api_b >= api_t &&
+          (api_l > 0 || api_t > 0 || api_r < int32_t(ref_w) || api_b < int32_t(ref_h))) {
+        intersect_rect(float(api_l) / float(ref_w), float(api_t) / float(ref_h),
+                       float(api_r) / float(ref_w), float(api_b) / float(ref_h));
+      }
+
+      const uint32_t packed_win = LoadU32(base, snap.device + 10432);
+      const uint32_t packed_tl = LoadU32(base, snap.device + 10436);
+      const uint32_t packed_br = LoadU32(base, snap.device + 10440);
+      const auto sign_ext15 = [](uint32_t v) -> int32_t {
+        v &= 0x7FFFu;
+        return (v & 0x4000u) ? int32_t(v | 0xFFFF8000u) : int32_t(v);
+      };
+      int32_t off_x = 0;
+      int32_t off_y = 0;
+      if ((packed_tl >> 31) == 0) {
+        off_x = sign_ext15(packed_win);
+        off_y = sign_ext15(packed_win >> 16);
+      }
+      const int32_t psc_l = int32_t(packed_tl & 0x7FFFu) + off_x;
+      const int32_t psc_t = int32_t((packed_tl >> 16) & 0x7FFFu) + off_y;
+      const int32_t psc_r = int32_t(packed_br & 0x7FFFu) + off_x;
+      const int32_t psc_b = int32_t((packed_br >> 16) & 0x7FFFu) + off_y;
+      if (psc_r > psc_l && psc_b > psc_t &&
+          (psc_l > 0 || psc_t > 0 || psc_r < int32_t(ref_w) || psc_b < int32_t(ref_h))) {
+        intersect_rect(float(psc_l) / float(ref_w), float(psc_t) / float(ref_h),
+                       float(psc_r) / float(ref_w), float(psc_b) / float(ref_h));
+      }
+    }
+  }
+
+  float menu_y0 = 0.0f;
+  float menu_y1 = 1.0f;
+  if (gta4::aspect::MenuBodyClipY(base, &menu_y0, &menu_y1) ||
+      gta4::aspect::MenuBodyClipForBatchAddress(guest_source, batch_start, &menu_y0, &menu_y1)) {
+    intersect_rect(0.0f, menu_y0, 1.0f, menu_y1);
+    snap.menu_clip = true;
+  }
+  return snap;
+}
+
+static bool IsMainDisplayOverlayTarget(uint8_t* base, uint32_t width, uint32_t height,
+                                       const OverlayClipSnapshot& clip) {
+  if (!base || !width || !height) return false;
+  if (gta4::input::TouchRadarLocalViewport(base)) return false;
+
+  uint32_t display_w = 0, display_h = 0, render_w = 0, render_h = 0;
+  {
+    std::lock_guard lock(g_native_resolution_mutex);
+    display_w = g_native_resolution.display_width;
+    display_h = g_native_resolution.display_height;
+    render_w = g_native_resolution.render_width;
+    render_h = g_native_resolution.render_height;
+  }
+
+  auto matches_main_extent = [&](uint32_t w, uint32_t h) -> bool {
+    if (!w || !h) return false;
+    if (w == width && h == height) return true;
+    if (display_w && display_h && w == display_w && h == display_h) return true;
+    if (render_w && render_h && w == render_w && h == render_h) return true;
+    return w == kOriginalRenderTargetWidth && h == kOriginalRenderTargetHeight;
+  };
+
+  if (clip.rt0 && clip.phone_surface && clip.rt0 == clip.phone_surface) {
+    return false;
+  }
+  if (clip.rt_w && clip.rt_h && !matches_main_extent(clip.rt_w, clip.rt_h)) {
+    return false;
+  }
+  if (!clip.vp_obj || !clip.vp_w || !clip.vp_h) return true;
+  if (clip.vp_w == width && clip.vp_h == height) return true;
+  return display_w && display_h && clip.vp_w == display_w && clip.vp_h == display_h;
+}
+
 // Full Chinese pack: draw the replacement string ourselves, one quad per
 // token. The guest already laid out the retail English source and computed a
 // glyph box plus UV rectangle in sub_821F1EE0; we overwrite both, exactly like
@@ -5097,6 +5266,30 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
   uint32_t retail_slot = LoadU8(base, kZhFontField);
   if (retail_slot >= kAtlasToGuestSlot.size()) retail_slot = 0;
 
+  const auto* overlay_pack =
+      (REXCVAR_GET(gta4_zh_native_overlay) &&
+       gta4::zh_overlay::FrameQueue::Instance().IsRendererReady())
+          ? gta4::zh_overlay::Pack::Load()
+          : nullptr;
+  const OverlayClipSnapshot clip_snap = CaptureOverlayClipSnapshot(
+      base, width, height, gta4::zh_full::drawing ? gta4::zh_full::drawing->guest_source : 0,
+      gta4::zh_full::batch_start);
+  const bool near_bottom = std::min(y_top, y_bottom) > 0.70f;
+  const bool near_top_help = std::max(y_top, y_bottom) < 0.45f;
+  bool use_native_overlay = overlay_pack != nullptr;
+  if (use_native_overlay) {
+    const std::string mode = REXCVAR_GET(gta4_zh_native_overlay_mode);
+    if (mode == "off") {
+      use_native_overlay = false;
+    } else if (mode == "subtitles_help" && !run->subtitle && !near_bottom && !near_top_help) {
+      use_native_overlay = false;
+    } else if (!IsMainDisplayOverlayTarget(base, width, height, clip_snap) || !std::isfinite(x) ||
+               !std::isfinite(y_top) || !std::isfinite(y_bottom) || x < -0.25f || x > 1.25f ||
+               cjk < 0.005f || cjk > 0.5f) {
+      use_native_overlay = false;
+    }
+  }
+
   // Layout pass: honour explicit breaks and measure every line on its own.
   std::array<float, kZhMaxLines> line_width{};
   unsigned line = 0, lines = 1;
@@ -5123,7 +5316,6 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
   }
   if (!(natural > 0)) return false;
 
-  const bool near_bottom = std::min(y_top, y_bottom) > 0.70f;
   const bool center_subtitle = run->subtitle && near_bottom;
   const float retail_width = run->width / float(lines);
   float avail = retail_width;
@@ -5154,6 +5346,53 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
   // One line advance, in the direction the retail box already runs.
   const float pitch = std::abs(y_bottom - y_top) * font_scale * 1.2f;
   const float down = std::copysign(pitch, y_bottom - y_top);
+  float ov_middle = middle;
+  const float ov_down = pitch;
+  if (use_native_overlay && near_bottom && lines > 1) {
+    const float line_bottom = middle + std::abs(y_bottom - y_top) * 0.5f + float(lines - 1) * ov_down;
+    if (line_bottom > 0.94f) {
+      ov_middle -= (line_bottom - 0.94f);
+    }
+  }
+
+  const uint32_t base_rgba = gta4::zh_overlay::ArgbToImCol32(LoadU32(base, kZhGlyphState + 20));
+  uint32_t cur_rgba = base_rgba;
+  std::vector<gta4::zh_overlay::OverlayItem> overlay_items;
+  if (use_native_overlay) {
+    overlay_items.reserve(32);
+  }
+  std::string pending_ascii;
+  float pending_ascii_x0 = 0.0f;
+  float pending_ascii_vis_x1 = 0.0f;
+  float pending_ascii_y0 = 0.0f;
+  float pending_ascii_y1 = 0.0f;
+  auto flush_ascii = [&]() {
+    if (!use_native_overlay || pending_ascii.empty()) {
+      pending_ascii.clear();
+      return;
+    }
+    while (!pending_ascii.empty() && pending_ascii.back() == ' ') {
+      pending_ascii.pop_back();
+    }
+    if (!pending_ascii.empty() && pending_ascii_vis_x1 > pending_ascii_x0) {
+      gta4::zh_overlay::OverlayItem item;
+      item.kind = gta4::zh_overlay::OverlayItem::Kind::kAsciiRun;
+      item.x0 = pending_ascii_x0;
+      item.y0 = pending_ascii_y0;
+      item.x1 = pending_ascii_vis_x1;
+      item.y1 = pending_ascii_y1;
+      item.color_rgba = cur_rgba;
+      item.subtitle = run->subtitle;
+      item.has_clip = clip_snap.has_clip;
+      item.clip_x0 = clip_snap.x0;
+      item.clip_y0 = clip_snap.y0;
+      item.clip_x1 = clip_snap.x1;
+      item.clip_y1 = clip_snap.y1;
+      item.text = pending_ascii;
+      overlay_items.push_back(std::move(item));
+    }
+    pending_ascii.clear();
+  };
 
   unsigned drawn = 0;
   unsigned bound = ~0u;
@@ -5164,6 +5403,7 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
     const Token t = NextToken(run->text, p, &data);
     if (t.kind == TokenKind::kEnd || !t.bytes) break;
     if (t.force_wrap) {
+      flush_ascii();
       if (line + 1 < kZhMaxLines) ++line;
       pen = line_left[line];
       continue;
@@ -5181,7 +5421,77 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
       raw_advance = TokenAdvance(ctx, base, t, cjk);
     }
     const float advance = raw_advance * scale;
-    const float line_middle = middle + float(line) * down;
+    const float line_middle =
+        (use_native_overlay ? ov_middle : middle) + float(line) * (use_native_overlay ? ov_down : down);
+    if (use_native_overlay) {
+      if (t.kind == TokenKind::kAscii) {
+        if (t.byte >= 32 && advance > 0) {
+          const float half_y = std::abs(cjk * y_scale * 0.5f * scale);
+          if (t.byte == ' ' && pending_ascii.empty()) {
+            // Skip leading spaces before starting an ASCII span.
+          } else {
+            if (pending_ascii.empty()) {
+              pending_ascii_x0 = pen;
+              pending_ascii_vis_x1 = pen;
+              pending_ascii_y0 = line_middle - half_y;
+              pending_ascii_y1 = line_middle + half_y;
+            }
+            pending_ascii.push_back(char(t.byte));
+            if (t.byte > 32) {
+              pending_ascii_vis_x1 = pen + advance;
+              ++drawn;
+            }
+          }
+        }
+      } else if (t.kind == TokenKind::kChinese) {
+        flush_ascii();
+        const auto* os = t.glyph_known ? overlay_pack->slot(t.glyph) : nullptr;
+        if (os && os->ink && advance > 0) {
+          const float half_y = std::abs(advance * y_scale * 0.5f);
+          gta4::zh_overlay::OverlayItem item;
+          item.kind = gta4::zh_overlay::OverlayItem::Kind::kChineseGlyph;
+          item.x0 = pen;
+          item.y0 = line_middle - half_y;
+          item.x1 = pen + advance;
+          item.y1 = line_middle + half_y;
+          item.color_rgba = cur_rgba;
+          item.glyph_index = t.glyph;
+          item.subtitle = run->subtitle;
+          item.has_clip = clip_snap.has_clip;
+          item.clip_x0 = clip_snap.x0;
+          item.clip_y0 = clip_snap.y0;
+          item.clip_x1 = clip_snap.x1;
+          item.clip_y1 = clip_snap.y1;
+          overlay_items.push_back(std::move(item));
+          ++drawn;
+        }
+      } else if (icon_symbol && advance > 0) {
+        flush_ascii();
+        const uint32_t saved_symbol = LoadU32(base, kZhGlyphState + 44);
+        StoreU32(base, kZhGlyphState + 44, icon_symbol);
+        PPCContext icon = ctx;
+        icon.r5.u64 = 224;
+        icon.f1.f64 = double(pen);
+        icon.f2.f64 = double(run->retail_y + float(line) * ov_down);
+        auto* saved_drawing = drawing;
+        drawing = nullptr;
+        __imp__sub_821F1EE0(icon, base);
+        drawing = saved_drawing;
+        StoreU32(base, kZhGlyphState + 44, saved_symbol);
+        bound = retail_slot;
+        ++drawn;
+      } else if (t.kind == TokenKind::kCommand) {
+        const uint32_t next_rgba = gta4::zh_overlay::ApplyColorTag(icon_token, cur_rgba, base_rgba);
+        if (next_rgba != cur_rgba) {
+          flush_ascii();
+          cur_rgba = next_rgba;
+        }
+      } else if (t.kind == TokenKind::kSeparator) {
+        flush_ascii();
+      }
+      pen += advance;
+      continue;
+    }
     if (t.kind == TokenKind::kAscii) {
       if (t.byte > 32 && advance > 0) {
         // Delegate ASCII/Latin characters to the retail sub_821F1EE0 path so
@@ -5274,6 +5584,10 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
     }
     pen += advance;
   }
+  flush_ascii();
+  if (use_native_overlay && !overlay_items.empty()) {
+    gta4::zh_overlay::FrameQueue::Instance().AppendPending(overlay_items);
+  }
   // Leave the batch's own slot bound: the guest re-binds at the end of
   // sub_821F1EE0, but not if it thinks the descriptor is unchanged.
   if (bound != ~0u && bound != retail_slot) BindFontSlot(ctx, base, retail_slot);
@@ -5287,7 +5601,9 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
     static std::atomic<bool> lock{false};
     const float dy = y_bottom - y_top;
     const uint32_t key = uint32_t(std::llround(y_top * 1e4f)) * 2654435761u ^
-                         uint32_t(std::llround(dy * 1e4f));
+                         uint32_t(std::llround(dy * 1e4f)) ^
+                         (use_native_overlay ? 0x1111u : 0x2222u) ^
+                         (clip_snap.menu_clip ? 0x4444u : 0u);
     while (lock.exchange(true, std::memory_order_acquire)) {}
     bool fresh = true;
     for (size_t i = 0; i < seen_count; ++i)
@@ -5295,10 +5611,11 @@ static bool DrawChineseRun(PPCContext& ctx, uint8_t* base,
     if (fresh && seen_count < seen_boxes.size()) seen_boxes[seen_count++] = key;
     lock.store(false, std::memory_order_release);
     if (fresh)
-      ZH_LOG("run glyphs=%u lines=%u scale=%.3f width=%.4f box=[%.4f %.4f %.4f %.4f] cjk=%.4f mid=%.4f font=%u binds=%u align=%d",
+      ZH_LOG("run glyphs=%u lines=%u scale=%.3f width=%.4f box=[%.4f %.4f %.4f %.4f] cjk=%.4f mid=%.4f font=%u binds=%u align=%d ov=%d clip=(%d %.3f %.3f)",
              drawn, lines, double(scale), double(run->width),
              double(x), double(y_top), double(LoadF32(base, box + 8)), double(y_bottom),
-             double(cjk), double(middle), retail_slot, glyph_atlas, int(run->align));
+             double(cjk), double(middle), retail_slot, glyph_atlas, int(run->align),
+             int(use_native_overlay), int(clip_snap.has_clip), double(clip_snap.y0), double(clip_snap.y1));
   }
   return drawn != 0;
 }
@@ -8103,6 +8420,7 @@ extern "C" void sub_82A467D8(PPCContext& ctx, uint8_t* base) {
         command.diagnostic_device_flag_10942, command.diagnostic_force_content_probe);
   }
   g_last_present_frontbuffer.store(command.frontbuffer_texture, std::memory_order_relaxed);
+  gta4::zh_overlay::FrameQueue::Instance().CommitFrame(command.submitted_frame);
   SubmitNativeCommand(command);
   ctx.r3.u32 = device;
 }

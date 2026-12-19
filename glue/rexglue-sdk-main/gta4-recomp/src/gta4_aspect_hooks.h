@@ -69,4 +69,23 @@ class FrontendLayoutScope {
   uint8_t* base_ = nullptr;
   std::array<uint32_t, 2> addresses_{}, originals_{}, replacements_{};
 };
+class MenuBodyClipOverrideScope {
+ public:
+  explicit MenuBodyClipOverrideScope(bool enabled);
+  ~MenuBodyClipOverrideScope();
+  MenuBodyClipOverrideScope(const MenuBodyClipOverrideScope&) = delete;
+  MenuBodyClipOverrideScope& operator=(const MenuBodyClipOverrideScope&) = delete;
+
+ private:
+  bool previous_ = false;
+};
+bool MenuBodyClipY(uint8_t* base,
+                   float* out_y0,
+                   float* out_y1,
+                   bool include_override = false);
+bool MenuBodyClipForBatchAddress(uint32_t guest_source,
+                                 uint32_t batch_start,
+                                 float* out_y0,
+                                 float* out_y1);
+
 }  // namespace gta4::aspect

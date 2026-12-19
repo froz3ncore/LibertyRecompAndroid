@@ -12,6 +12,9 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.os.VibratorManager;
 import android.system.ErrnoException;
 import android.system.Os;
 import android.util.Log;
@@ -68,6 +71,11 @@ public class LibertyActivity extends SDLActivity {
     private static final String DEFAULT_ARGS = "default_args.txt";
 
     private String[] mArguments = new String[0];
+    private boolean mChineseTouchLabels;
+    private TouchGyroscope mTouchGyro;
+    private TouchSessionPanel mTouchPanel;
+    private boolean mEnableTouchPanel;
+    private boolean mTouchResumed;
     /** "--android_surface=WxH" in args.txt: fixed swapchain size, scaled to the panel by the display hardware. */
     private static final String SURFACE_ARGUMENT = "--android_surface=";
     private int mSurfaceWidth;
@@ -107,8 +115,35 @@ public class LibertyActivity extends SDLActivity {
     /** Launcher "Performance test settings": reflection intervals in frames. */
     static final String EXTRA_WATER_REFLECTION_INTERVAL = "perf_water_reflection_interval";
     static final String EXTRA_OTHER_REFLECTION_INTERVAL = "perf_other_reflection_interval";
+    private static final int REQUEST_LIBERTY_TOUCH_EDITOR = 742;
     private boolean mDebugLog;
     private File mDebugLogFile;
+    private boolean mLibertyTouchLayout;
+    private boolean mTouchEditorOpen;
+    private Handler mTouchEditorPollHandler;
+    private final Runnable mTouchEditorPollTick = new Runnable() {
+        @Override
+        public void run() {
+            if (mLibertyTouchLayout && mTouchResumed && !mTouchEditorOpen) {
+                try {
+                    int ctx = nativePollTouchEditorRequest();
+                    if (ctx >= 0) {
+                        mTouchEditorOpen = true;
+                        Intent ed = new Intent(LibertyActivity.this, TouchEditorActivity.class);
+                        ed.putExtra(TouchEditorActivity.EXTRA_CONTEXT, ctx);
+                        startActivityForResult(ed, REQUEST_LIBERTY_TOUCH_EDITOR);
+                        return;
+                    }
+                } catch (UnsatisfiedLinkError ignored) {
+                    mLibertyTouchLayout = false;
+                    return;
+                }
+            }
+            if (mTouchEditorPollHandler != null && mLibertyTouchLayout && mTouchResumed) {
+                mTouchEditorPollHandler.postDelayed(this, 300);
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -128,6 +163,7 @@ public class LibertyActivity extends SDLActivity {
                     + (supported ? "on" : "not supported by this device"));
         }
         setupOsd();
+        if (mEnableTouchPanel) mTouchPanel = new TouchSessionPanel(this, mChineseTouchLabels);
         if (intent != null && intent.getBooleanExtra(EXTRA_TRAINER, false)) {
             mTrainer = new TrainerOverlay(this);
             addContentView(mTrainer, new FrameLayout.LayoutParams(
@@ -159,14 +195,55 @@ public class LibertyActivity extends SDLActivity {
     }
 
     @Override
+    protected void onResume() {
+        super.onResume();
+        mTouchResumed = true;
+        if (mTouchPanel != null) mTouchPanel.setRunning(true);
+        if (mTouchGyro != null) mTouchGyro.setActive(hasWindowFocus());
+        if (mLibertyTouchLayout) {
+            if (mTouchEditorPollHandler == null) mTouchEditorPollHandler = new Handler(Looper.getMainLooper());
+            mTouchEditorPollHandler.removeCallbacks(mTouchEditorPollTick);
+            mTouchEditorPollHandler.postDelayed(mTouchEditorPollTick, 300);
+        }
+    }
+
+    @Override
     protected void onPause() {
+        mTouchResumed = false;
+        if (mTouchEditorPollHandler != null) mTouchEditorPollHandler.removeCallbacks(mTouchEditorPollTick);
+        if (mTouchPanel != null) mTouchPanel.setRunning(false);
+        if (mTouchGyro != null) mTouchGyro.setActive(false);
+        cancelPhoneVibration();
         if (mTrainer != null) mTrainer.close();
         super.onPause();
     }
 
     @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        if (requestCode == REQUEST_LIBERTY_TOUCH_EDITOR) {
+            mTouchEditorOpen = false;
+            if (resultCode == RESULT_OK) {
+                try {
+                    nativeReloadLibertyTouchLayout();
+                } catch (UnsatisfiedLinkError ignored) {
+                }
+            }
+            return;
+        }
+        super.onActivityResult(requestCode, resultCode, data);
+    }
+
+    @Override
     protected void onDestroy() {
+        if (mTouchEditorPollHandler != null) mTouchEditorPollHandler.removeCallbacks(mTouchEditorPollTick);
+        if (mTouchPanel != null) mTouchPanel.setRunning(false);
+        if (mTouchGyro != null) mTouchGyro.setActive(false);
         updateQuickResume(false);
+        cancelPhoneVibration();
+        try {
+            nativeClearPhoneVibration();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
         if (mTrainer != null) mTrainer.destroy();
         super.onDestroy();
     }
@@ -203,6 +280,52 @@ public class LibertyActivity extends SDLActivity {
     // Disable with "--osd=false" in args.txt.
     // ---------------------------------------------------------------------
     private static native float[] nativeGetPerf();
+    private static native int nativePollTouchEditorRequest();
+    private static native void nativeReloadLibertyTouchLayout();
+    private native void nativeInitPhoneVibration();
+    private native void nativeClearPhoneVibration();
+    private Vibrator mPhoneVibrator;
+
+    private Vibrator ensurePhoneVibrator() {
+        if (mPhoneVibrator != null) return mPhoneVibrator;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                VibratorManager manager = (VibratorManager) getSystemService(Context.VIBRATOR_MANAGER_SERVICE);
+                if (manager != null) mPhoneVibrator = manager.getDefaultVibrator();
+            }
+            if (mPhoneVibrator == null) {
+                mPhoneVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            }
+        } catch (Throwable ignored) {
+        }
+        return mPhoneVibrator;
+    }
+
+    @SuppressWarnings("unused") // Called via JNI from InputSystem::SetState when android_phone_vibration=true.
+    public void setPhoneVibration(int leftMotor, int rightMotor) {
+        Vibrator vibrator = ensurePhoneVibrator();
+        if (vibrator == null || !vibrator.hasVibrator()) return;
+        int peak = Math.max(Math.max(0, leftMotor), Math.max(0, rightMotor));
+        try {
+            if (peak <= 0) {
+                vibrator.cancel();
+                return;
+            }
+            int amplitude = vibrator.hasAmplitudeControl()
+                    ? Math.max(1, Math.min(255, (peak * 255 + 32767) / 65535))
+                    : VibrationEffect.DEFAULT_AMPLITUDE;
+            vibrator.vibrate(VibrationEffect.createOneShot(180, amplitude));
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void cancelPhoneVibration() {
+        if (mPhoneVibrator == null) return;
+        try {
+            mPhoneVibrator.cancel();
+        } catch (Throwable ignored) {
+        }
+    }
 
     private TextView mOsd;
     private Handler mOsdHandler;
@@ -493,6 +616,18 @@ public class LibertyActivity extends SDLActivity {
                     + "/files/" + LAUNCH_REPORT + ".");
         }
         super.loadLibraries();
+        if (mChineseTouchLabels) {
+            try {
+                TouchLabels.install();
+            } catch (RuntimeException | UnsatisfiedLinkError e) {
+                Log.w(TAG, "Using default touch labels", e);
+            }
+        }
+        ensurePhoneVibrator();
+        try {
+            nativeInitPhoneVibration();
+        } catch (UnsatisfiedLinkError ignored) {
+        }
     }
 
     /**
@@ -579,6 +714,7 @@ public class LibertyActivity extends SDLActivity {
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
+        if (mTouchGyro != null) mTouchGyro.setActive(hasFocus && mTouchResumed);
         if (hasFocus) {
             hideSystemBars();
         }
@@ -650,6 +786,7 @@ public class LibertyActivity extends SDLActivity {
         }
         migrateArguments(argsFile);
         migrateConfig(new File(new File(dataRoot, "LibertyRecomp"), "native.toml"));
+        boolean zhLocale = isChineseLocale();
         List<String> arguments = new ArrayList<>(Arrays.asList(readArguments(argsFile)));
         boolean verifyMenu = getIntent() != null && getIntent().getBooleanExtra(EXTRA_ZH_MENU, false);
         boolean zhMenu = arguments.contains("--zh_menu_preview=true") || verifyMenu;
@@ -658,14 +795,41 @@ public class LibertyActivity extends SDLActivity {
         boolean preview = zhMenu && zhPack.length() == 5120;
         setenv("LIBERTY_ZH_MENU", preview ? zhPack.getAbsolutePath() : "");
         if (zhMenu) Log.i(TAG, "zh-menu: preview=" + preview + " bytes=" + zhPack.length());
-        // Full Chinese pack: opt-in via --zh_full=true or the launcher extra.
-        // The pack is a local, replaceable asset; game RPF/XEX are untouched.
-        boolean verifyFull = getIntent() != null && getIntent().getBooleanExtra(EXTRA_ZH_FULL, false);
-        boolean zhFull = arguments.contains("--zh_full=true") || verifyFull;
+        // Full Chinese pack: opt-in via --zh_full=true or the launcher extra, and
+        // enabled automatically on Chinese system locales unless explicitly turned off.
+        Boolean argZhFull = null;
+        for (String arg : arguments) {
+            if (arg.startsWith("--zh_full=")) {
+                argZhFull = Boolean.valueOf("true".equals(arg.substring("--zh_full=".length()).trim()));
+            }
+        }
+        boolean zhFull;
+        if (getIntent() != null && getIntent().hasExtra(EXTRA_ZH_FULL)) {
+            zhFull = getIntent().getBooleanExtra(EXTRA_ZH_FULL, false);
+        } else if (argZhFull != null) {
+            zhFull = argZhFull.booleanValue();
+        } else {
+            zhFull = !zhMenu && zhLocale;
+        }
         arguments.removeIf(a -> a.startsWith("--zh_full="));
         File zhFullPack = new File(resources, "zh_full.bin");
         boolean full = zhFull && zhFullPack.isFile() && zhFullPack.length() > 1024;
         setenv("LIBERTY_ZH_FULL", full ? zhFullPack.getAbsolutePath() : "");
+        File zhOverlayPack = new File(resources, "zh_overlay.bin");
+        boolean overlay = full && zhOverlayPack.isFile() && zhOverlayPack.length() > 1024;
+        setenv("LIBERTY_ZH_OVERLAY", overlay ? zhOverlayPack.getAbsolutePath() : "");
+        if (zhLocale) {
+            boolean hasDefaultSubtitlesArg = false;
+            for (String arg : arguments) {
+                if (arg.startsWith("--gta4_default_subtitles=")) {
+                    hasDefaultSubtitlesArg = true;
+                    break;
+                }
+            }
+            if (!hasDefaultSubtitlesArg) {
+                arguments.add("--gta4_default_subtitles=true");
+            }
+        }
         if (zhFull) Log.i(TAG, "zh-full: enabled=" + full + " bytes=" + zhFullPack.length());
         mOsdEnabled = !arguments.contains("--osd=false");
         mOsdShowFps = !arguments.contains("--osd_fps=false");
@@ -702,6 +866,11 @@ public class LibertyActivity extends SDLActivity {
                 Log.w(TAG, "bad " + argument);
             }
         }
+        mChineseTouchLabels = (zhLocale || zhFull) && arguments.contains("--gta4_touch_layout=context");
+        mTouchGyro = TouchGyroscope.fromArguments(this, arguments);
+        mEnableTouchPanel = arguments.contains("--gta4_touch_layout=context")
+                && !arguments.contains("--touch_controls=off");
+        mLibertyTouchLayout = arguments.contains("--gta4_touch_layout=liberty");
         mArguments = arguments.toArray(new String[0]);
         String driver = readFirstLine(new File(dataRoot, "driver.txt"));
         mDriverText = driver;
@@ -798,6 +967,11 @@ public class LibertyActivity extends SDLActivity {
             arguments.add("--install_update_source=" + update.getAbsolutePath());
             Log.i(TAG, "install title update " + update);
         }
+    }
+
+    private static boolean isChineseLocale() {
+        String lang = Locale.getDefault().getLanguage();
+        return lang != null && lang.startsWith("zh");
     }
 
     private static void setenv(String name, String value) {

@@ -44,6 +44,7 @@
 #include "postfx_resource_pool.h"
 #include "dirty_state_delta.h"
 #include "frame_constant_arena.h"
+#include "hitch_ring.h"
 #include "native_constant_upload.h"
 #include "native_working_set.h"
 #include "native_immutable_bindings.h"
@@ -119,6 +120,7 @@ namespace rex::graphics::gta4_native {
 
 class NativeTextureUploadBatch;
 class NativeGpuScopeSummary;
+class DecodedBlockCache;
 
 class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
  public:
@@ -1531,7 +1533,7 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
                                             NativeVertexNumericType numeric_type);
   static VkFormat GetDefaultVertexFormat(NativeVertexNumericType numeric_type,
                                          uint32_t component_count);
-  void RegisterShader(const RegisterShaderCommand& command);
+  void RegisterShader(const RegisterShaderCommand& command, bool preload = false);
   void RegisterVertexDeclaration(const RegisterVertexDeclarationCommand& command);
   const NativeShader* FindRegisteredShader(uint32_t handle, ShaderStage stage) const;
   void DestroyShaderResources();
@@ -2698,11 +2700,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
                             const NativeUploadAllocation& shared);
   VkPipelineCache native_pipeline_cache_ = VK_NULL_HANDLE;
   std::filesystem::path native_pipeline_cache_root_;
+  std::shared_ptr<DecodedBlockCache> decoded_block_cache_;
   std::filesystem::path native_pipeline_cache_path_;
   uint32_t native_pipeline_cache_title_id_ = 0;
   std::atomic<uint64_t> native_pipeline_cache_generation_{0};
   uint64_t native_pipeline_cache_saved_generation_ = 0;
   std::unique_ptr<NativePipelineCompilerState> native_pipeline_compiler_;
+  FrameHitchRing native_hitch_ring_;
   uint64_t native_pipeline_unreported_compile_ticks_ = 0;
   uint64_t native_pipeline_unreported_wait_ticks_ = 0;
   uint64_t native_pipeline_unreported_creates_ = 0;

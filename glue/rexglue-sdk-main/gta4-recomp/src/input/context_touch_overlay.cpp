@@ -3,14 +3,62 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
+#include <mutex>
 #include <vector>
+#if defined(__ANDROID__)
+#include <jni.h>
+#endif
 #include <rex/input/absolute_pointer.h>
 #include <rex/ui/image_decode.h>
 
 #include "input/context_touch_settings.h"
 #include "input/gamepad_touch_overlay.h"
+#include "input/liberty_touch_overlay.h"
 
 namespace gta4::input {
+
+#if defined(__ANDROID__)
+namespace {
+struct AndroidLabels {
+  int width = 0, height = 0, columns = 0;
+  std::vector<std::string> keys;
+  std::vector<jint> pixels;
+};
+std::mutex labels_mutex;
+std::shared_ptr<const AndroidLabels> android_labels;
+}  // namespace
+
+// SDLActivity loads the library before starting the game thread. Only the
+// render thread creates and owns the texture, including after a surface reset.
+extern "C" JNIEXPORT __attribute__((used)) void JNICALL
+Java_com_libertyrecomp_TouchLabels_nativeInstall(JNIEnv* env, jclass, jobjectArray keys,
+                                                jintArray pixels, jint width, jint height, jint columns) {
+  if (!keys || !pixels || width <= 0 || height <= 0 || width > 2048 || height > 2048 ||
+      columns <= 0 || columns > width || env->GetArrayLength(pixels) != width * height) return;
+  const int count = env->GetArrayLength(keys);
+  if (count <= 0 || count > 512) return;
+  auto atlas = std::make_shared<AndroidLabels>();
+  atlas->width = width;
+  atlas->height = height;
+  atlas->columns = columns;
+  for (int i = 0; i < count; ++i) {
+    auto name = static_cast<jstring>(env->GetObjectArrayElement(keys, i));
+    if (!name) return;
+    const char* key = env->GetStringUTFChars(name, nullptr);
+    if (!key) return;
+    atlas->keys.emplace_back(key);
+    env->ReleaseStringUTFChars(name, key);
+    env->DeleteLocalRef(name);
+  }
+  atlas->pixels.resize(width * height);
+  env->GetIntArrayRegion(pixels, 0, width * height, atlas->pixels.data());
+  if (env->ExceptionCheck()) return;
+  // White RGB even on transparent texels avoids dark fringes during filtering.
+  for (auto& p : atlas->pixels) p |= 0x00FFFFFF;
+  std::lock_guard lock(labels_mutex);
+  android_labels = std::move(atlas);
+}
+#endif
 
 ContextTouchOverlay::ContextTouchOverlay(rex::ui::ImGuiDrawer* drawer,
                                          rex::ui::ImmediateDrawer* immediate,
@@ -20,6 +68,31 @@ ContextTouchOverlay::ContextTouchOverlay(rex::ui::ImGuiDrawer* drawer,
   if (window) editor_mouse_ = std::make_unique<ContextTouchEditorMouse>(window);
 }
 
+void ContextTouchOverlay::InitializeLabels() {
+  labels_initialized_ = true;
+#if defined(__ANDROID__)
+  const auto atlas = [] {
+    std::lock_guard lock(labels_mutex);
+    return android_labels;
+  }();
+  if (atlas && immediate_) {
+    label_texture_ = immediate_->CreateTexture(atlas->width, atlas->height,
+        rex::ui::ImmediateTextureFilter::kLinear, false,
+        reinterpret_cast<const uint8_t*>(atlas->pixels.data()));
+    if (label_texture_) {
+      const int cols = atlas->columns;
+      const int rows = (static_cast<int>(atlas->keys.size()) + cols - 1) / cols;
+      for (int i = 0; i < static_cast<int>(atlas->keys.size()); ++i) {
+        const float u = float(i % cols) / cols, v = float(i / cols) / rows;
+        labels_.emplace(atlas->keys[i], ContextTouchIcon{
+            static_cast<ImTextureID>(reinterpret_cast<uintptr_t>(label_texture_.get())),
+            {u, v}, {u + 1.0f / cols, v + 1.0f / rows}, 2.0f});
+      }
+    }
+  }
+#endif
+}
+
 void ContextTouchOverlay::SetIconResolver(ContextTouchIconResolver resolver, void* context) noexcept {
   icon_resolver_ = resolver;
   icon_context_ = context;
@@ -27,6 +100,13 @@ void ContextTouchOverlay::SetIconResolver(ContextTouchIconResolver resolver, voi
 
 bool ContextTouchOverlay::ResolveIcon(void* context, std::string_view id, ContextTouchIcon* icon) {
   auto& self = *static_cast<ContextTouchOverlay*>(context);
+  if (icon && id.starts_with('#')) {
+    if (self.labels_.empty()) return false;
+    auto label = self.labels_.find(std::string(id.substr(1)));
+    if (label == self.labels_.end()) return false;
+    *icon = label->second;
+    return true;
+  }
   if (!icon || !self.immediate_ || self.icon_directory_.empty() || id.empty() ||
       !std::all_of(id.begin(), id.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; })) return false;
   const std::string key(id);
@@ -62,6 +142,8 @@ bool ContextTouchOverlay::ResolveIcon(void* context, std::string_view id, Contex
 
 void ContextTouchOverlay::OnDraw(ImGuiIO& io) {
   (void)FlushContextTouchSettings();
+  SetLibertyIconResolver(icon_resolver_ ? icon_resolver_ : ResolveIcon,
+                         icon_resolver_ ? icon_context_ : this);
   if (GamepadTouchLayoutSelected()) {
     repaint_needed_ = UpdateAndDrawGamepadTouchOverlay(
         ImGui::GetForegroundDrawList(), ImGui::GetFont(), ImGui::GetFontSize(), io.DisplaySize.x,
@@ -69,6 +151,7 @@ void ContextTouchOverlay::OnDraw(ImGuiIO& io) {
     return;
   }
   const auto snapshot = GetContextTouchDrawableOverlaySnapshot();
+  if (snapshot.visible && !labels_initialized_) InitializeLabels();
   repaint_needed_ = snapshot.visible && snapshot.layout.mode != ContextTouchMode::kFrontend &&
                     snapshot.layout.mode != ContextTouchMode::kMap;
   DrawContextTouchOverlay(ImGui::GetForegroundDrawList(), ImGui::GetFont(), ImGui::GetFontSize(),

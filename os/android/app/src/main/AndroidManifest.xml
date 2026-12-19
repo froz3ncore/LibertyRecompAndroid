@@ -96,5 +96,11 @@
                 android:name="SDL_ENV.SDL_JOYSTICK_HIDAPI"
                 android:value="0" />
         </activity>
+        <activity
+            android:name=".TouchEditorActivity"
+            android:exported="false"
+            android:theme="@style/AppTheme.Fullscreen"
+            android:screenOrientation="sensorLandscape"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode" />
     </application>
 </manifest>

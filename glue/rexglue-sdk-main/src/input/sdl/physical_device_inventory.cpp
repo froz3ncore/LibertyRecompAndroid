@@ -11,6 +11,13 @@
 #include <rex/input/absolute_pointer.h>
 #include <rex/platform.h>
 
+#include "gamepad_filter.h"
+
+#if REX_PLATFORM_ANDROID
+#include <jni.h>
+#include <SDL3/SDL_system.h>
+#endif
+
 #if REX_PLATFORM_MAC && !REX_PLATFORM_IOS
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
@@ -287,6 +294,95 @@ bool Contains(const std::vector<uint64_t>& ids, uint64_t id) {
   return std::find(ids.begin(), ids.end(), id) != ids.end();
 }
 
+#if REX_PLATFORM_ANDROID
+// Returns false only when Android's InputDevice inventory confirms that a
+// named device is virtual or lacks SOURCE_JOYSTICK (e.g. OEM key-only daemons
+// like "uinput-xiaomi" that advertise GAMEPAD without any analog sticks/axes).
+bool AndroidGamepadLooksReal(std::string_view target_name) noexcept {
+  if (IsIgnoredAndroidGamepadName(target_name)) return false;
+  if (target_name.empty()) return true;
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  if (!env) return true;
+  jclass cls = env->FindClass("android/view/InputDevice");
+  if (!cls) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    return true;
+  }
+  jmethodID get_ids = env->GetStaticMethodID(cls, "getDeviceIds", "()[I");
+  jmethodID get_device = env->GetStaticMethodID(cls, "getDevice", "(I)Landroid/view/InputDevice;");
+  jmethodID get_name = env->GetMethodID(cls, "getName", "()Ljava/lang/String;");
+  jmethodID get_sources = env->GetMethodID(cls, "getSources", "()I");
+  jmethodID is_virtual = env->GetMethodID(cls, "isVirtual", "()Z");
+  jfieldID f_joystick = env->GetStaticFieldID(cls, "SOURCE_JOYSTICK", "I");
+  if (!get_ids || !get_device || !get_name || !get_sources || !is_virtual || !f_joystick) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    env->DeleteLocalRef(cls);
+    return true;
+  }
+  const jint source_joystick = env->GetStaticIntField(cls, f_joystick);
+  jintArray id_arr = static_cast<jintArray>(env->CallStaticObjectMethod(cls, get_ids));
+  if (env->ExceptionCheck() || !id_arr) {
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (id_arr) env->DeleteLocalRef(id_arr);
+    env->DeleteLocalRef(cls);
+    return true;
+  }
+  const jsize len = env->GetArrayLength(id_arr);
+  jint* ids = len > 0 ? env->GetIntArrayElements(id_arr, nullptr) : nullptr;
+  bool matched = false;
+  bool looks_real = false;
+  if (ids) {
+    for (jsize i = 0; i < len; ++i) {
+      jobject dev = env->CallStaticObjectMethod(cls, get_device, ids[i]);
+      if (env->ExceptionCheck() || !dev) {
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (dev) env->DeleteLocalRef(dev);
+        continue;
+      }
+      jstring jname = static_cast<jstring>(env->CallObjectMethod(dev, get_name));
+      if (!env->ExceptionCheck() && jname) {
+        const char* utf = env->GetStringUTFChars(jname, nullptr);
+        const bool same = utf && std::string_view(utf) == target_name;
+        if (utf) env->ReleaseStringUTFChars(jname, utf);
+        if (same) {
+          matched = true;
+          const bool virt = env->CallBooleanMethod(dev, is_virtual) == JNI_TRUE;
+          const jint src = env->CallIntMethod(dev, get_sources);
+          if (!env->ExceptionCheck() && !virt && (src & source_joystick) == source_joystick) {
+            looks_real = true;
+          }
+          if (env->ExceptionCheck()) env->ExceptionClear();
+        }
+      } else if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+      }
+      if (jname) env->DeleteLocalRef(jname);
+      env->DeleteLocalRef(dev);
+      if (looks_real) break;
+    }
+    env->ReleaseIntArrayElements(id_arr, ids, JNI_ABORT);
+  }
+  env->DeleteLocalRef(id_arr);
+  env->DeleteLocalRef(cls);
+  return matched ? looks_real : true;
+}
+#endif
+
+bool IsPhysicalGameController(SDL_JoystickID id) noexcept {
+  if (!id || SDL_IsJoystickVirtual(id)) return false;
+#if REX_PLATFORM_ANDROID
+  const char* joy_name = SDL_GetJoystickNameForID(id);
+  const char* pad_name = SDL_GetGamepadNameForID(id);
+  if ((joy_name && IsIgnoredAndroidGamepadName(joy_name)) ||
+      (pad_name && IsIgnoredAndroidGamepadName(pad_name))) {
+    return false;
+  }
+  const char* probe_name = (joy_name && *joy_name) ? joy_name : pad_name;
+  if (probe_name && !AndroidGamepadLooksReal(probe_name)) return false;
+#endif
+  return true;
+}
+
 }  // namespace
 
 void PhysicalDeviceInventory::Refresh(uint64_t timestamp_ns, bool force) {
@@ -353,7 +449,7 @@ void PhysicalDeviceInventory::Refresh(uint64_t timestamp_ns, bool force) {
   if (auto ids = SDL_GetGamepads(&count)) {
     std::vector<uint64_t> gamepads;
     for (int index = 0; index < count; ++index)
-      if (ids[index] && !SDL_IsJoystickVirtual(ids[index])) gamepads.push_back(uint64_t(ids[index]));
+      if (IsPhysicalGameController(ids[index])) gamepads.push_back(uint64_t(ids[index]));
     SDL_free(ids);
     service.ReplaceGameControllers(gamepads, timestamp_ns);
   }

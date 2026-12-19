@@ -24,11 +24,13 @@
 #include <rex/logging.h>
 #include <rex/ui/virtual_key.h>
 
+#include "gamepad_filter.h"
 #include "sdl_axis_policy.h"
 #include "sdl_hotplug_policy.h"
 #include "sdl_rumble_policy.h"
 
 REXCVAR_DEFINE_STRING(hid_mappings_file, "", "Input", "Path to SDL gamecontroller mappings file");
+REXCVAR_DECLARE(bool, input_controller_vibration);
 
 namespace rex::input::sdl {
 
@@ -363,9 +365,16 @@ std::optional<std::vector<SDL_JoystickID>> SDLInputDriver::QueryControllerInvent
   std::vector<SDL_JoystickID> inventory;
   inventory.reserve(size_t(std::max(gamepad_count, 0)));
   for (int i = 0; i < gamepad_count; ++i) {
-    if (gamepad_ids[i]) {
-      inventory.push_back(gamepad_ids[i]);
+    if (!gamepad_ids[i]) continue;
+#if REX_PLATFORM_ANDROID
+    const char* joy_name = SDL_GetJoystickNameForID(gamepad_ids[i]);
+    const char* pad_name = SDL_GetGamepadNameForID(gamepad_ids[i]);
+    if ((joy_name && IsIgnoredAndroidGamepadName(joy_name)) ||
+        (pad_name && IsIgnoredAndroidGamepadName(pad_name))) {
+      continue;
     }
+#endif
+    inventory.push_back(gamepad_ids[i]);
   }
   SDL_free(gamepad_ids);
   return inventory;
@@ -411,6 +420,11 @@ X_RESULT SDLInputDriver::GetCapabilities(uint32_t user_index, uint32_t flags,
   UpdateXCapabilities(*controller);
 
   std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
+  if (!REXCVAR_GET(input_controller_vibration)) {
+    out_caps->flags =
+        static_cast<uint16_t>(out_caps->flags.get() & ~uint16_t(X_INPUT_CAPS_FFB_SUPPORTED));
+    out_caps->vibration = {};
+  }
 
   return X_ERROR_SUCCESS;
 }
@@ -502,8 +516,9 @@ X_RESULT SDLInputDriver::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibrat
     return X_ERROR_DEVICE_NOT_CONNECTED;
   }
 
-  const uint16_t left_motor = vibration->left_motor_speed;
-  const uint16_t right_motor = vibration->right_motor_speed;
+  const bool enabled = REXCVAR_GET(input_controller_vibration);
+  const uint16_t left_motor = enabled ? static_cast<uint16_t>(vibration->left_motor_speed) : 0;
+  const uint16_t right_motor = enabled ? static_cast<uint16_t>(vibration->right_motor_speed) : 0;
   if (!controller->rumble_supported) {
     if (!left_motor && !right_motor) {
       return X_ERROR_SUCCESS;

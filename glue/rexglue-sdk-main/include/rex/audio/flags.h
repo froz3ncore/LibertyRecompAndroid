@@ -15,4 +15,5 @@
 
 REXCVAR_DECLARE(bool, audio_mute);
 REXCVAR_DECLARE(int32_t, audio_maxqframes);
+REXCVAR_DECLARE(bool, audio_adaptive_rebuffer);
 REXCVAR_DECLARE(bool, ffmpeg_verbose);
