@@ -1751,7 +1751,9 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   uint32_t address = heap_base_ + parent_address - parent_heap_start;
   if (!BaseHeap::AllocFixed(address, size, alignment, allocation_type, protect)) {
     REXSYS_ERROR("PhysicalHeap::Alloc unable to pin physical memory in physical heap");
-    // TODO(benvanik): don't leak parent memory.
+    if (!parent_heap_->Release(parent_address)) {
+      REXSYS_ERROR("PhysicalHeap::Alloc unable to roll back its parent allocation");
+    }
     return false;
   }
   *out_address = address;
