@@ -75,6 +75,7 @@
 #include "native_owner_retirement.h"
 #include "native_performance_samples.h"
 #include "native_profile_detail.h"
+#include "native_pipeline_lookahead.h"
 #include "native_pipeline_lookup_memo.h"
 #include "native_reflection_registry.h"
 #include "native_resolve_policy.h"
@@ -1882,7 +1883,16 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
                                      const NativeRenderingTarget& target,
                                      uint32_t user_pointer_stride = 0,
                                      bool primitive_restart_enable = false, bool prewarm = false);
-  void TryPrewarmDrawPipeline(const NativeCommand& command);
+  struct PipelineDrawParameters {
+    uint32_t primitive_type = 0;
+    uint32_t user_pointer_stride = 0;
+    bool primitive_restart_enable = false;
+  };
+  static bool DecodePipelineDrawParameters(const NativeCommand& command,
+                                           PipelineDrawParameters& parameters);
+  uint64_t PipelinePreparationSignature(const NativeCommand& command, uint64_t policy) const;
+  bool TryPrewarmDrawPipeline(const NativeCommand& command);
+  void PrepareFramePipelines();
   bool GetRequiredVertexStreams(const NativePipelineState& state,
                                 std::array<bool, kVertexStreamCount>& required_streams) const;
   bool UploadBufferResource(const std::shared_ptr<const NativeBufferResource>& resource,
@@ -2755,6 +2765,13 @@ class Gta4NativeGraphicsSystem final : public system::IGraphicsSystem {
   VkPipelineLayout cached_pipeline_layout_ = VK_NULL_HANDLE;
   std::unordered_map<NativePipelineKey, NativePipeline, NativePipelineKeyHash> native_pipelines_;
   NativePipelineLookupLifetime native_pipeline_lookup_lifetime_;
+  NativePipelineLookahead native_pipeline_lookahead_;
+  std::chrono::steady_clock::time_point next_pipeline_lookahead_report_{};
+  uint32_t pipeline_lookahead_frames_ = 0;
+  uint32_t pipeline_lookahead_attempted_ = 0;
+  uint32_t pipeline_lookahead_ready_ = 0;
+  uint64_t pipeline_lookahead_us_ = 0;
+  uint64_t pipeline_lookahead_max_us_ = 0;
   // Recorder-owned memo across pipeline-state snapshots. A snapshot forks on
   // every texture or stream change, so its inline memo rarely sees a second
   // draw. This one is keyed by what GetOrCreatePipeline actually reads; shader

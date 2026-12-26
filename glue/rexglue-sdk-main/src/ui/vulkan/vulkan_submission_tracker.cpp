@@ -50,7 +50,9 @@ void VulkanSubmissionTracker::Shutdown() {
   const VulkanDevice::Functions& dfn = vulkan_device_->functions();
   const VkDevice device = vulkan_device_->device();
   if (!AwaitAllSubmissionsCompletion()) {
-    const VkResult idle_result = dfn.vkDeviceWaitIdle(device);
+    const VkResult idle_result = WatchGpuCall("vkDeviceWaitIdle", [&] {
+      return dfn.vkDeviceWaitIdle(device);
+    });
     gpu_flight::Record("tracker.device-idle", uint64_t(uintptr_t(device)), submission_current_,
                        0, uint64_t(uintptr_t(this)), 0, int32_t(idle_result));
     if (idle_result < VK_SUCCESS) {

@@ -20,12 +20,51 @@
 #include <rex/logging.h>
 #include <rex/math.h>
 #include <rex/ui/vulkan/device.h>
+#include <rex/ui/vulkan/spirv_int64_lowering.h>
+#include <rex/ui/vulkan/spirv_version_downgrade.h>
 #include <rex/ui/vulkan/util.h>
 
 namespace rex {
 namespace ui {
 namespace vulkan {
 namespace util {
+
+bool LowerUnsupportedInt64(const uint32_t* code, size_t word_count,
+                          std::vector<uint32_t>& lowered) {
+  // Capabilities come first. Avoid building the instruction map for shaders
+  // that already run on devices without Int64.
+  bool uses_int64 = false;
+  for (size_t offset = 5; offset + 1 < word_count; offset += 2) {
+    if (code[offset] != ((2u << 16) | spirv_int64::op::Capability)) {
+      break;
+    }
+    if (code[offset + 1] == spirv_int64::kCapabilityInt64) {
+      uses_int64 = true;
+      break;
+    }
+  }
+  if (!uses_int64) return true;
+  std::string reason;
+  if (spirv_int64::Lower(code, word_count, lowered, &reason)) {
+    return true;
+  }
+  static std::atomic<uint32_t> failures{0};
+  const uint32_t count = ++failures;
+  if ((count & (count - 1)) == 0) {
+    REXLOG_WARN("Vulkan shader needs unsupported 64-bit integer lowering: {}", reason);
+  }
+  return false;
+}
+
+bool DowngradeSpirvTo13(const uint32_t* code, size_t word_count,
+                      std::vector<uint32_t>& downgraded) {
+  std::string reason;
+  if (spirv_version::DowngradeTo13(code, word_count, downgraded, &reason)) {
+    return true;
+  }
+  REXLOG_WARN("Vulkan 1.1 shader could not be converted to SPIR-V 1.3: {}", reason);
+  return false;
+}
 
 void FlushMappedMemoryRange(const VulkanDevice* const vulkan_device, const VkDeviceMemory memory,
                             const uint32_t memory_type, const VkDeviceSize offset,

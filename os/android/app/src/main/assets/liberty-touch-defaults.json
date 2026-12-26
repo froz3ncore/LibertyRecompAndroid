@@ -1374,5 +1374,96 @@
         "label_zh": "跳过过场"
       }
     ]
+  },
+  {
+    "id": "taxi",
+    "name": "Taxi",
+    "name_zh": "出租车",
+    "controls": [
+      {
+        "id": "pause",
+        "kind": "button",
+        "anchor": "center",
+        "x": -150.0,
+        "y": 56.0,
+        "r": 32.0,
+        "icon": "Menu",
+        "hint": "START",
+        "label": "PAUSE",
+        "label_zh": "暂停"
+      },
+      {
+        "id": "move",
+        "kind": "stick",
+        "anchor": "left",
+        "x": 280.0,
+        "y": 550.0,
+        "r": 88.0,
+        "icon": "None",
+        "hint": "LS",
+        "label": "DESTINATION",
+        "label_zh": "目的地"
+      },
+      {
+        "id": "camera",
+        "kind": "stick",
+        "anchor": "right",
+        "x": 440.0,
+        "y": 550.0,
+        "r": 82.0,
+        "icon": "View",
+        "hint": "RS",
+        "label": "LOOK",
+        "label_zh": "视角"
+      },
+      {
+        "id": "select",
+        "kind": "button",
+        "anchor": "right",
+        "x": 125.0,
+        "y": 590.0,
+        "r": 62.0,
+        "icon": "Check",
+        "hint": "A",
+        "label": "SELECT / SKIP TRIP",
+        "label_zh": "确认 / 跳过行程"
+      },
+      {
+        "id": "back",
+        "kind": "button",
+        "anchor": "right",
+        "x": 290.0,
+        "y": 615.0,
+        "r": 48.0,
+        "icon": "Back",
+        "hint": "B",
+        "label": "BACK",
+        "label_zh": "返回"
+      },
+      {
+        "id": "hurry",
+        "kind": "button",
+        "anchor": "right",
+        "x": 125.0,
+        "y": 460.0,
+        "r": 48.0,
+        "icon": "Gas",
+        "hint": "X",
+        "label": "HURRY",
+        "label_zh": "催司机"
+      },
+      {
+        "id": "exit",
+        "kind": "button",
+        "anchor": "right",
+        "x": 125.0,
+        "y": 335.0,
+        "r": 48.0,
+        "icon": "Door",
+        "hint": "Y",
+        "label": "EXIT TAXI",
+        "label_zh": "下车"
+      }
+    ]
   }
 ]

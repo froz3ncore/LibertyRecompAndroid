@@ -11,13 +11,13 @@ int main() {
     AudioRebufferPolicy policy(32);
     assert(!policy.rebuffering());
     assert(policy.target_blocks() == 2);
-    assert(!policy.ShouldHoldForRebuffer(1));
+    assert(!policy.RecoverySilenceBlocks(1, 1));
 
     policy.OnUnderrun();
     assert(policy.rebuffering());
     assert(policy.target_blocks() == 2);
-    assert(policy.ShouldHoldForRebuffer(1));   // 1 < 2 -> hold
-    assert(!policy.ShouldHoldForRebuffer(2));  // 2 >= 2 -> release
+    assert(policy.RecoverySilenceBlocks(1, 1));   // 1 < 2 -> hold
+    assert(!policy.RecoverySilenceBlocks(2, 1));  // 2 >= 2 -> release
     assert(!policy.rebuffering());
   }
 
@@ -25,19 +25,19 @@ int main() {
   //    then sustained clean playback decays target back down to 2.
   {
     AudioRebufferPolicy::Config cfg{};
-    cfg.clean_callbacks_to_decay = 8;
+    cfg.clean_blocks_to_decay = 8;
     AudioRebufferPolicy policy(64, cfg);
 
     for (uint32_t expected = 2; expected <= 6; ++expected) {
       policy.OnUnderrun();
       assert(policy.target_blocks() == expected);
-      assert(policy.ShouldHoldForRebuffer(expected - 1));
-      assert(!policy.ShouldHoldForRebuffer(expected));
+      assert(policy.RecoverySilenceBlocks(expected - 1, 1));
+      assert(!policy.RecoverySilenceBlocks(expected, 1));
     }
     // Further underrun clamps at max_blocks (6).
     policy.OnUnderrun();
     assert(policy.target_blocks() == 6);
-    assert(!policy.ShouldHoldForRebuffer(6));
+    assert(!policy.RecoverySilenceBlocks(6, 1));
 
     // Decay step by step back to 2.
     for (uint32_t expected = 5; expected >= 2; --expected) {
@@ -54,17 +54,27 @@ int main() {
     assert(policy.target_blocks() == 2);
   }
 
-  // 3. Safety valve releases sparse audio after max_wait_callbacks.
+  // 3. Safety valve releases sparse audio after max_wait_blocks.
   {
     AudioRebufferPolicy::Config cfg{};
-    cfg.max_wait_callbacks = 3;
+    cfg.max_wait_blocks = 4;
     AudioRebufferPolicy policy(32, cfg);
     policy.OnUnderrun();
-    assert(policy.ShouldHoldForRebuffer(1));
-    assert(policy.ShouldHoldForRebuffer(1));
-    assert(policy.ShouldHoldForRebuffer(1));
-    assert(!policy.ShouldHoldForRebuffer(1));  // wait_callbacks == 3 -> release
+    assert(policy.RecoverySilenceBlocks(1, 1));
+    assert(policy.RecoverySilenceBlocks(1, 1));
+    assert(policy.RecoverySilenceBlocks(1, 1));
+    assert(!policy.RecoverySilenceBlocks(1, 1));  // waited_blocks == 4 -> release
     assert(!policy.rebuffering());
+  }
+
+  // A large callback cannot turn short recovery into a full silent burst.
+  {
+    AudioRebufferPolicy policy(32);
+    policy.OnUnderrun();
+    assert(policy.RecoverySilenceBlocks(1, 32) == 5);
+    assert(policy.RecoverySilenceBlocks(1, 27) == 0);
+    policy.OnUnderrun(32);
+    assert(policy.RecoverySilenceBlocks(1, 32) == 0);
   }
 
   // 4. Small queue clamping prevents deadlock.
@@ -81,7 +91,7 @@ int main() {
   {
     AudioRebufferPolicy policy(32);
     policy.OnUnderrun();
-    policy.ShouldHoldForRebuffer(2);
+    policy.RecoverySilenceBlocks(2, 1);
     policy.OnUnderrun();
     assert(policy.target_blocks() == 3);
     policy.Reset();

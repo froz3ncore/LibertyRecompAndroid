@@ -70,7 +70,7 @@ import java.util.zip.ZipInputStream;
  * always takes effect.</p>
  *
  * <p>The choice is stored in {@code driver.txt}, which LibertyActivity reads:
- * {@code turnip} (bundled), {@code system}, or {@code custom:NAME} for a
+ * {@code turnip} (bundled), {@code system}, {@code dimensity}, or {@code custom:NAME} for a
  * driver package imported from a .zip into {@code files/drivers/NAME/}.</p>
  */
 public class LauncherActivity extends Activity {
@@ -89,6 +89,7 @@ public class LauncherActivity extends Activity {
     private static final int REQUEST_SAVE_IMPORT = 31;
     private static final int REQUEST_TOUCH_EXPORT = 32;
     private static final int REQUEST_TOUCH_IMPORT = 33;
+    private static final int REQUEST_POST_FX_IMPORT = 34;
     private List<SaveManager.SaveSlotInfo> mPendingSaveExportSlots;
     private android.app.Dialog mSaveManagerDialog;
     private LinearLayout mSaveListContainer;
@@ -154,7 +155,8 @@ public class LauncherActivity extends Activity {
         }, "InstallerLoad").start();
         // `am start ... --ez play true` (the development scripts) goes
         // straight into the game with the current driver choice.
-        if (savedInstanceState == null && getIntent().getBooleanExtra("play", false)) play(false);
+        if (savedInstanceState == null && !GpuWatchdog.hasNotice(this)
+                && getIntent().getBooleanExtra("play", false)) play(false);
     }
 
     @Override
@@ -162,11 +164,37 @@ public class LauncherActivity extends Activity {
         super.onResume();
         refreshDrivers();
         refreshStatus();
+        showRecoveryNotice();
         if (mInstallerReady) refreshInstall();
         refreshCrash();
         refreshSettingsSummary();
         mMain.removeCallbacks(mStopDebugLog);
         mMain.postDelayed(mStopDebugLog, 10000);
+    }
+
+    private void showRecoveryNotice() {
+        String report = GpuWatchdog.takeNotice(this);
+        if (report == null) return;
+        getIntent().removeExtra("play");
+        boolean gameStall = report.contains("\nkind: game\n");
+        String title = gameStall ? tr("游戏无响应", "Game stopped responding")
+                : tr("GPU 无响应", "GPU stopped responding");
+        String message = gameStall
+                ? tr("游戏进程已结束。可用「一键分享日志包」导出卡死记录。",
+                        "The game process ended. Use Share log bundle to export the stall report.")
+                : tr("游戏已退出。可用系统 Vulkan 驱动重试本次启动。",
+                        "The game stopped. You can retry this launch with the system Vulkan driver.");
+        AlertDialog.Builder dialog = new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setMessage(message + "\n\n" + report.trim())
+                .setNegativeButton(tr("关闭", "Close"), null);
+        if (!gameStall) {
+            String episode = report.contains("\nstart episode: tlad\n") ? "tlad"
+                    : report.contains("\nstart episode: tbogt\n") ? "tbogt" : null;
+            dialog.setPositiveButton(tr("用系统驱动重试", "Retry with system driver"),
+                    (closed, which) -> play(false, true, episode));
+        }
+        dialog.show();
     }
 
     // Only once the game process is gone: a running game keeps recording.
@@ -329,6 +357,12 @@ public class LauncherActivity extends Activity {
         playParams.topMargin = dp(18);
         left.addView(mPlay, playParams);
 
+        Button episodes = button(tr("直接进入资料片", "Play an episode"), false);
+        episodes.setOnClickListener(v -> showEpisodeLaunch());
+        LinearLayout.LayoutParams episodeParams = new LinearLayout.LayoutParams(dp(260), dp(44));
+        episodeParams.topMargin = dp(10);
+        left.addView(episodes, episodeParams);
+
         Button debugPlay = button(tr("启动游戏（调试日志）", "Play (Debug Log)"), false);
         debugPlay.setOnClickListener(v -> play(true));
         LinearLayout.LayoutParams debugParams = new LinearLayout.LayoutParams(dp(260), dp(44));
@@ -341,7 +375,7 @@ public class LauncherActivity extends Activity {
         shareLogsParams.topMargin = dp(8);
         left.addView(shareLogs, shareLogsParams);
 
-        mTouchLayout = button(tr("按键布局", "Touch layout"), false);
+        mTouchLayout = button(tr("操控选项", "Control options"), false);
         mTouchLayout.setOnClickListener(v -> showTouchSettings());
         LinearLayout.LayoutParams touchParams = new LinearLayout.LayoutParams(dp(260), dp(48));
         touchParams.topMargin = dp(10);
@@ -428,10 +462,10 @@ public class LauncherActivity extends Activity {
         right.addView(actions, matchWrap(dp(12)));
 
         right.addView(text(tr(
-                "支持 AdrenoTools 驱动包（含 .so 与 meta.json 的 zip）。游戏需要 Vulkan 1.2；"
+                "支持 AdrenoTools 驱动包（含 .so 与 meta.json 的 zip）。游戏需要 Vulkan 1.1 或更新版本及所需功能；"
                         + "若选定驱动无法启动，将自动回落到设备系统驱动。",
                 "Turnip packages for AdrenoTools (a zip with a .so and meta.json) "
-                        + "work here. The game needs Vulkan 1.2; if a driver cannot start, the game "
+                        + "work here. The game needs Vulkan 1.1 or newer with the required features. If a driver cannot start, the game "
                         + "falls back to the device's own driver."), 12, R.color.picker_muted),
                 matchWrap(dp(10)));
 
@@ -1438,8 +1472,12 @@ public class LauncherActivity extends Activity {
         addDriver(DriverBridge.TURNIP, tr("Turnip 26.3.0-R6（内置）", "Turnip 26.3.0-R6 (bundled)"),
                 tr("推荐用于 Adreno 6xx/7xx", "Recommended for Adreno 6xx/7xx"));
         addDriver(DriverBridge.SYSTEM, tr("系统默认驱动", "System driver"),
-                tr("使用设备自带 Vulkan 驱动（需支持 Vulkan 1.2，8xx 机型推荐）",
-                        "The device's own Vulkan driver (needs Vulkan 1.2)"));
+                tr("使用设备自带 Vulkan 驱动，推荐用于 Adreno 8xx",
+                        "Uses the device's Vulkan driver. Recommended for Adreno 8xx."));
+        addDriver(DriverBridge.DIMENSITY, tr("联发科天玑（Mali / Immortalis）",
+                        "MediaTek Dimensity (Mali / Immortalis)"),
+                tr("使用系统 Vulkan 驱动，按 GPU 能力启用兼容路径",
+                        "Uses system Vulkan with capability-based compatibility."));
         File[] packages = customRoot().listFiles();
         if (packages != null) {
             Arrays.sort(packages);
@@ -1485,8 +1523,8 @@ public class LauncherActivity extends Activity {
         String gpu = readFirstLine(new File("/sys/class/kgsl/kgsl-3d0/gpu_model"));
         if (gen == 0) {
             mDriverAdvice.setText(tr(
-                    "检测到非骁龙 GPU（天玑 / Exynos / Tensor 等）：内置 Turnip 不兼容，请保持「系统默认驱动」（需支持 Vulkan 1.2）。",
-                    "Non-Adreno GPU detected: keep System driver (Vulkan 1.2 required)."));
+                    "非 Adreno 设备请选「系统默认驱动」。天玑设备也可选「联发科天玑」。",
+                    "Use System driver on non-Adreno devices. MediaTek Dimensity also uses system Vulkan."));
         } else if (gen == 8) {
             mDriverAdvice.setText(tr(
                     "检测到高通 " + (gpu != null ? gpu : "Adreno 8xx")
@@ -1550,6 +1588,7 @@ public class LauncherActivity extends Activity {
         }
         String lower = line.toLowerCase(Locale.ROOT);
         if (lower.equals(DriverBridge.SYSTEM)) return DriverBridge.SYSTEM;
+        if (lower.equals(DriverBridge.DIMENSITY)) return DriverBridge.DIMENSITY;
         if (lower.startsWith(DriverBridge.CUSTOM_PREFIX)) {
             return DriverBridge.CUSTOM_PREFIX + line.substring(DriverBridge.CUSTOM_PREFIX.length()).trim();
         }
@@ -1630,6 +1669,14 @@ public class LauncherActivity extends Activity {
         if (requestCode == REQUEST_TOUCH_IMPORT) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null) {
                 importTouchLayoutFromUri(data.getData());
+            }
+            return;
+        }
+        if (requestCode == REQUEST_POST_FX_IMPORT) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) {
+                importPostFx(data.getData());
+            } else {
+                showPostFxSettings();
             }
             return;
         }
@@ -1912,7 +1959,7 @@ public class LauncherActivity extends Activity {
         }
     }
 
-    private static final String[] TOUCH_LAYOUTS = {"gamepad", "context", "liberty"};
+    private static final String[] TOUCH_LAYOUTS = {"liberty", "context", "gamepad"};
     private static final String[] TOUCH_MODES = {"auto", "on", "off"};
     private static final String[] STICK_MODES = {"auto", "fixed", "floating", "invisible"};
     private static final String[] XHYN_MOVE_MODES = {"fixed", "floating", "invisible"};
@@ -2057,9 +2104,9 @@ public class LauncherActivity extends Activity {
                     ViewGroup.LayoutParams.WRAP_CONTENT, 1f) : matchWrap(0));
         }
         RadioGroup layout = optionChoice(layouts, tr("按键布局", "Touch layout"), TOUCH_LAYOUTS,
-                new String[]{tr("Xbox 手柄（默认）", "Xbox (default)"),
+                new String[]{tr("XHYN 触控（默认）", "XHYN Mobile (default)"),
                         tr("智能触控（本项目）", "Mobile (context)"),
-                        tr("XHYN 触控（Liberty）", "XHYN Mobile (liberty)")},
+                        tr("Xbox 手柄", "Xbox")},
                 cfg.get("gta4_touch_layout"), TOUCH_LAYOUT_ID);
         RadioGroup mode = optionChoice(modes, tr("触屏按键显示", "Show controls"), TOUCH_MODES,
                 new String[]{tr("自动（连接手柄时隐藏）", "Auto (hide with gamepad)"),
@@ -2073,6 +2120,12 @@ public class LauncherActivity extends Activity {
 
         TextView help = text("", 13, R.color.picker_muted);
         panel.addView(help, matchWrap(dp(8)));
+        android.widget.CheckBox autoCenter = styledCheck(
+                tr("自动回正视角", "Auto-center camera"),
+                tr("步行和驾驶时自动把视角转回默认方向。下次启动游戏时生效。",
+                        "Returns the camera toward its default angle while walking and driving. Applies on next launch."),
+                "true".equals(cfg.get("gta4_camera_auto_center")));
+        panel.addView(autoCenter, matchWrap(dp(4)));
         LinearLayout tuning = new LinearLayout(this);
         tuning.setOrientation(LinearLayout.VERTICAL);
         panel.addView(tuning, matchWrap(dp(6)));
@@ -2339,6 +2392,7 @@ public class LauncherActivity extends Activity {
             ArgsConfig latest = new ArgsConfig();
             latest.setOrRemove("gta4_touch_layout", checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID));
             latest.setOrRemove("touch_controls", checkedChoice(mode, TOUCH_MODES, TOUCH_MODE_ID));
+            latest.setOrRemove("gta4_camera_auto_center", Boolean.toString(autoCenter.isChecked()));
             if ("context".equals(checkedChoice(layout, TOUCH_LAYOUTS, TOUCH_LAYOUT_ID))) {
                 latest.setOrRemove("gta4_touch_steering_buttons", Boolean.toString(arrows.isChecked()));
                 latest.setOrRemove("gta4_touch_symbols", Boolean.toString(symbols.isChecked()));
@@ -2381,9 +2435,9 @@ public class LauncherActivity extends Activity {
         if (mGraphicsSummary == null || mDataRoot == null) return;
         ArgsConfig cfg = new ArgsConfig();
         String rawLayout = cfg.get("gta4_touch_layout");
-        String layout = "liberty".equals(rawLayout) ? tr("XHYN 触控", "XHYN")
-                : ("context".equals(rawLayout) ? tr("智能触控", "Mobile") : "Xbox");
-        mTouchLayout.setText(tr("按键布局 · ", "Touch layout · ") + layout
+        String layout = "gamepad".equals(rawLayout) ? "Xbox"
+                : ("context".equals(rawLayout) ? tr("智能触控", "Mobile") : tr("XHYN 触控", "XHYN"));
+        mTouchLayout.setText(tr("操控选项 · ", "Control options · ") + layout
                 + ("off".equals(cfg.get("touch_controls")) ? tr("（隐藏）", " (hidden)") : ""));
         String res = cfg.get("resolution");
         String upscaler = readUpscalerChoice(cfg);
@@ -2432,6 +2486,38 @@ public class LauncherActivity extends Activity {
         }
     }
 
+    private void showPostFxSettings() {
+        PostFxSettings.show(this, isZh(), () -> {
+            Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            startActivityForResult(intent, REQUEST_POST_FX_IMPORT);
+        });
+    }
+
+    private void importPostFx(Uri uri) {
+        new Thread(() -> {
+            try {
+                String name = PostFxSettings.importFilter(getApplicationContext(), uri);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    toast(tr("已导入 ", "Imported ") + name);
+                    showPostFxSettings();
+                });
+            } catch (Exception error) {
+                Log.w(TAG, "FX import failed", error);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    new AlertDialog.Builder(this)
+                            .setTitle(tr("FX 导入失败", "FX import failed"))
+                            .setMessage(error.getMessage())
+                            .setPositiveButton(android.R.string.ok, (dialog, which) -> showPostFxSettings())
+                            .show();
+                });
+            }
+        }, "PostFxImport").start();
+    }
+
     private void showGraphicsSettings() {
         ArgsConfig cfg = new ArgsConfig();
         android.app.Dialog dialog = new android.app.Dialog(this);
@@ -2452,6 +2538,10 @@ public class LauncherActivity extends Activity {
         LinearLayout panel = new LinearLayout(this);
         panel.setOrientation(LinearLayout.VERTICAL);
 
+        Button postFx = button(tr("FX 滤镜", "FX filters"), false);
+        postFx.setOnClickListener(v -> showPostFxSettings());
+        panel.addView(postFx, matchWrap(dp(10)));
+
         TextView presetHeading = text(tr("快捷预设", "Quick presets"), 15, R.color.picker_text);
         presetHeading.setTypeface(Typeface.DEFAULT_BOLD);
         panel.addView(presetHeading, matchWrap(dp(10)));
@@ -2469,6 +2559,9 @@ public class LauncherActivity extends Activity {
         presets.addView(preset720, p2);
         presets.addView(presetDefault, p3);
         panel.addView(presets, matchWrap(dp(6)));
+        Button presetMali = button(tr("天玑 / Mali · 540p 兼容预设", "Dimensity / Mali · 540p preset"),
+                false);
+        panel.addView(presetMali, matchWrap(dp(6)));
 
         boolean zhMenuChecked = "true".equals(cfg.get("zh_menu_preview"));
         android.widget.CheckBox zhMenu = styledCheck("中文菜单试验",
@@ -2562,6 +2655,12 @@ public class LauncherActivity extends Activity {
                         "Uses previous runs and can increase startup time. Skipped without a cache."),
                 "true".equals(cfg.get("gta4_native_startup_prewarm")));
         panel.addView(prewarm, matchWrap(dp(4)));
+        android.widget.CheckBox pipelineLookahead = styledCheck(
+                tr("帧内管线预准备（测试）", "In-frame pipeline lookahead (test)"),
+                tr("在帧录制开始时提前准备接下来会用到的管线。默认关闭，开启后可对比街景卡顿。",
+                        "Prepares upcoming graphics pipelines at the start of frame recording. Off by default."),
+                "true".equalsIgnoreCase(cfg.get("gta4_native_pipeline_lookahead")));
+        panel.addView(pipelineLookahead, matchWrap(dp(4)));
         android.widget.CheckBox diskCache = styledCheck(
                 tr("缓存已解码的纹理（实验）", "Cache decoded textures (experimental)"),
                 tr("最多约 256 MB。仅用于部分 CPU 解码纹理。存储较慢时建议关闭。",
@@ -2573,11 +2672,17 @@ public class LauncherActivity extends Activity {
                 "Audio Queue Depth (Latency)"), AUDIO_Q_VALUES, audioQLabels(),
                 curAudioQ != null ? curAudioQ : "auto", 3600);
         android.widget.CheckBox adaptiveAudio = styledCheck(
-                tr("自适应音频恢复（实验）", "Adaptive audio recovery (experimental)"),
-                tr("断音后动态等待约 11–32 ms 缓冲再恢复，减少连续杂音（默认关闭，便于对照测试）。",
-                        "Holds ~11–32 ms recovery cushion after underruns to avoid buzz loops (off by default)."),
-                "true".equals(cfg.get("audio_adaptive_rebuffer")));
+                tr("自适应音频恢复", "Adaptive audio recovery"),
+                tr("断音后短暂等待缓冲，减少连续杂音。默认开启，可关闭做听感对照。",
+                        "Briefly rebuilds the audio queue after a dropout. On by default."),
+                !"false".equalsIgnoreCase(cfg.get("audio_adaptive_rebuffer")));
         panel.addView(adaptiveAudio, matchWrap(dp(4)));
+        android.widget.CheckBox audioLittleCores = styledCheck(
+                tr("音频处理放到小核（试验）", "Run audio processing on little cores (experimental)"),
+                tr("将游戏音频混音和 XMA 解码线程限制在可用的小核。重启游戏生效。",
+                        "Runs the game mixer and XMA decoder on available little cores. Applies on next launch."),
+                "true".equalsIgnoreCase(cfg.get("audio_use_little_cores")));
+        panel.addView(audioLittleCores, matchWrap(dp(4)));
         String curFontScale = cfg.get("gta4_zh_font_scale");
         RadioGroup fontScaleGroup = optionChoice(panel, tr("中文与字幕字体大小",
                 "Chinese & Subtitle Font Size"), FONT_SCALE_VALUES, fontScaleLabels(),
@@ -2691,6 +2796,20 @@ public class LauncherActivity extends Activity {
             thermalCheck.setChecked(true);
             verboseCheck.setChecked(false);
         });
+        presetMali.setOnClickListener(v -> {
+            selectOption(resGroup, RES_VALUES, "540p", 3000);
+            selectOption(upscalerGroup, UPSCALER_VALUES, "native", 3100);
+            selectOption(aaGroup, AA_VALUES, "off", 3200);
+            selectOption(fpsGroup, FPS_VALUES, "30", 3300);
+            selectOption(drawGroup, DRAW_VALUES, "dynamic", 3400);
+            selectOption(densityGroup, DENSITY_VALUES, "0.4", 3500);
+            selectOption(reflGroup, REFL_RES_VALUES, "quarter", 4100);
+            selectOption(compileThreadsGroup, COMPILE_THREADS_VALUES, "1", 4200);
+            selectOption(audioQGroup, AUDIO_Q_VALUES, "48", 3600);
+            adaptiveAudio.setChecked(true);
+            thermalCheck.setChecked(true);
+            verboseCheck.setChecked(false);
+        });
         presetDefault.setOnClickListener(v -> {
             selectOption(resGroup, RES_VALUES, "auto", 3000);
             selectOption(upscalerGroup, UPSCALER_VALUES, "auto", 3100);
@@ -2701,9 +2820,10 @@ public class LauncherActivity extends Activity {
             selectOption(reflGroup, REFL_RES_VALUES, "original", 4100);
             selectOption(compileThreadsGroup, COMPILE_THREADS_VALUES, "1", 4200);
             prewarm.setChecked(false);
+            pipelineLookahead.setChecked(false);
             diskCache.setChecked(false);
             selectOption(audioQGroup, AUDIO_Q_VALUES, "auto", 3600);
-            adaptiveAudio.setChecked(false);
+            adaptiveAudio.setChecked(true);
             osdCheck.setChecked(true);
             thermalCheck.setChecked(false);
             verboseCheck.setChecked(false);
@@ -2794,10 +2914,12 @@ public class LauncherActivity extends Activity {
             cfg.setOrRemove("gta4_native_pipeline_compile_threads",
                     "1".equals(compileThreadsVal) ? null : compileThreadsVal);
             cfg.setOrRemove("gta4_native_startup_prewarm", prewarm.isChecked() ? "true" : null);
+            cfg.setOrRemove("gta4_native_pipeline_lookahead", pipelineLookahead.isChecked() ? "true" : null);
             cfg.setOrRemove("gta4_native_converted_texture_disk_cache", diskCache.isChecked() ? "true" : null);
             String audioQVal = checkedChoice(audioQGroup, AUDIO_Q_VALUES, 3600);
             cfg.setOrRemove("audio_maxqframes", "auto".equals(audioQVal) ? null : audioQVal);
-            cfg.setOrRemove("audio_adaptive_rebuffer", adaptiveAudio.isChecked() ? "true" : null);
+            cfg.setOrRemove("audio_adaptive_rebuffer", adaptiveAudio.isChecked() ? null : "false");
+            cfg.setOrRemove("audio_use_little_cores", audioLittleCores.isChecked() ? "true" : null);
             cfg.setOrRemove("gta4_native_hitch_log", hitchLog.isChecked() ? "true" : null);
             String fontScaleVal = checkedChoice(fontScaleGroup, FONT_SCALE_VALUES, 3700);
             cfg.setOrRemove("gta4_zh_font_scale", "1.0".equals(fontScaleVal) ? null : fontScaleVal);
@@ -3588,7 +3710,41 @@ public class LauncherActivity extends Activity {
         return interval >= 0 && interval <= 3 ? interval : 1;
     }
 
+    private void showEpisodeLaunch() {
+        if (mBusy || Installer.running()) return;
+        List<String> labels = new ArrayList<>();
+        List<String> episodes = new ArrayList<>();
+        if (mInstalled && mInstallSummary != null) {
+            if (mInstallSummary.tladReady) {
+                labels.add(tr("失落与诅咒（TLAD）", "The Lost and Damned (TLAD)"));
+                episodes.add("tlad");
+            }
+            if (mInstallSummary.tbogtReady) {
+                labels.add(tr("夜生活之曲（TBoGT）", "The Ballad of Gay Tony (TBoGT)"));
+                episodes.add("tbogt");
+            }
+        }
+        if (episodes.isEmpty()) {
+            toast(tr("请先安装要进入的资料片。", "Install an episode before launching it."));
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle(tr("直接进入资料片", "Play an episode"))
+                .setItems(labels.toArray(new String[0]), (dialog, which) ->
+                        play(false, false, episodes.get(which)))
+                .setNegativeButton(tr("取消", "Cancel"), null)
+                .show();
+    }
+
     private void play(boolean debugLog) {
+        Intent launcher = getIntent();
+        String episode = launcher.getBooleanExtra("play", false)
+                ? launcher.getStringExtra(LibertyActivity.EXTRA_START_EPISODE) : null;
+        if (episode != null) launcher.removeExtra(LibertyActivity.EXTRA_START_EPISODE);
+        play(debugLog, false, episode);
+    }
+
+    private void play(boolean debugLog, boolean systemDriverRetry, String episode) {
         if (mBusy) return;
         if (Installer.running()) {
             toast(tr("游戏正在安装中。", "The game is being installed."));
@@ -3607,6 +3763,10 @@ public class LauncherActivity extends Activity {
             mMain.post(() -> {
                 setBusy(false, null);
                 Intent intent = new Intent(this, LibertyActivity.class);
+                if (systemDriverRetry) intent.putExtra(LibertyActivity.EXTRA_SYSTEM_DRIVER_RETRY, true);
+                if (LibertyActivity.isDirectEpisode(episode)) {
+                    intent.putExtra(LibertyActivity.EXTRA_START_EPISODE, episode);
+                }
                 // One-shot overrides for device tests. Do not persist the ADB override.
                 if (getIntent().getBooleanExtra("play", false)
                         && getIntent().getBooleanExtra(LibertyActivity.EXTRA_ZH_MENU, false)) {

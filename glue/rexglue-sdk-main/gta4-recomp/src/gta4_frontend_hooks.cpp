@@ -33,6 +33,7 @@
 #include "input/context_touch_controls.h"
 
 REXCVAR_DECLARE(std::string, gta4_episode_startup_prompt);
+REXCVAR_DECLARE(std::string, gta4_start_episode);
 REXCVAR_DEFINE_BOOL(gta4_frontend_advanced_graphics_menu, true, "GTA IV/Frontend",
                     "Add an Advanced Graphics page without exceeding the retail 20-row list widget")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -1860,10 +1861,35 @@ bool SwitchPauseTab(PPCContext& parent, uint8_t* base, policy::PauseTabDirection
 
 }  // namespace gta4::frontend_menu
 
+namespace {
+
+// The retail startup menu uses this content manager to identify mounted
+// episodes. Case 52 at 0x82244314 confirms the candidate posted by 0x82241428.
+constexpr uint32_t kEpisodeContentManager = 0x831E4DD4;
+constexpr uint32_t kStartupEpisodeCandidate = 0x82BF9864;
+thread_local int32_t direct_start_episode = -1;
+
+}  // namespace
+
 extern "C" void sub_82241428(PPCContext& ctx, uint8_t* base) {
   __imp__sub_82241428(ctx, base);
   const int32_t retail_episode = ctx.r3.s32;
   const std::string policy = REXCVAR_GET(gta4_episode_startup_prompt);
+  const auto requested = REXCVAR_GET(gta4_start_episode);
+  const int32_t episode = requested == "tlad" ? 1 : requested == "tbogt" ? 2 : -1;
+  direct_start_episode = -1;
+  if (episode > 0) {
+    const uint32_t manager = REX_LOAD_U32(kEpisodeContentManager);
+    if (manager && InvokeGuest(ctx, base, sub_8221A0D0, manager, episode, 0).r3.u8) {
+      direct_start_episode = episode;
+      ctx.r3.s64 = episode;
+      REXLOG_INFO("GTA IV episode startup: selected {} ({})", requested, episode);
+    } else {
+      ctx.r3.s64 = -1;
+      REXLOG_WARN("GTA IV episode startup: {} unavailable, continuing normal startup", requested);
+    }
+    return;
+  }
 
   if (policy == "off") {
     ctx.r3.s64 = -1;
@@ -1933,6 +1959,17 @@ extern "C" void sub_8221FD88(PPCContext& ctx, uint8_t* base) {
 }
 
 extern "C" void sub_8223F9F0(PPCContext& ctx, uint8_t* base) {
+  if (ctx.lr == 0x82244314 && ctx.r3.u32 == 52 && ctx.r5.u32 &&
+      direct_start_episode > 0 &&
+      REX_LOAD_U32(kStartupEpisodeCandidate) == static_cast<uint32_t>(direct_start_episode)) {
+    // Complete the stock startup prompt with its Yes response. The guest
+    // commits the episode and continues its usual mounting and save loading.
+    REX_STORE_U8(ctx.r5.u32, 1);
+    REXLOG_INFO("GTA IV episode startup: confirmed {}", direct_start_episode);
+    direct_start_episode = -1;
+    ctx.r3.u64 = 1;
+    return;
+  }
   // The stock storage dialog uses the same localized message for several
   // failures. These are its original r3 case IDs, also set by sub_82240C18
   // and the save-block serializer. Observe them without changing save flow.

@@ -313,6 +313,10 @@ if(UNIX AND NOT APPLE AND NOT ANDROID)
 endif()
 
 add_subdirectory(sdl3)
+if(ANDROID AND TARGET SDL3-shared)
+    include("${CMAKE_CURRENT_LIST_DIR}/../cmake/rexglue_sdl_aaudio_diagnostics.cmake")
+    rexglue_instrument_sdl_aaudio()
+endif()
 
 #=============================================================================
 # DXC API headers (vendored from DirectXShaderCompiler, runtime-loaded)

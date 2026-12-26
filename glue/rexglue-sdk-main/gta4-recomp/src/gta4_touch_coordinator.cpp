@@ -28,6 +28,9 @@
 #include "input/context_touch_context.h"
 #include "input/context_touch_controls.h"
 #include "input/context_touch_radar.h"
+#ifdef __ANDROID__
+#include "android/android_game_progress.h"
+#endif
 
 REXCVAR_DEFINE_BOOL(gta4_touch_trace, false, "GTA IV/Input/Touch",
                     "Trace joined touch pointer, layout, and retail action transactions");
@@ -575,6 +578,16 @@ void GTA4_TouchConsumePoll(PPCContext& context, uint8_t* base, uint64_t epoch) {
   const bool controls_active = rex::input::TouchControlsActive();
   const bool title_input_owned = GTA4_TouchTitleInputOwned();
   const bool editor_captures = gta4::input::ContextTouchEditorCapturesInput();
+#ifdef __ANDROID__
+  const uint32_t input_flags = uint32_t(touch_context.valid) |
+      (uint32_t(touch_context.cutscene) << 1) | (uint32_t(touch_context.loading) << 2) |
+      (uint32_t(touch_context.gameplay_allowed) << 3) |
+      (uint32_t(touch_context.native_input_allowed) << 4) |
+      (uint32_t(title_input_owned) << 5) | (uint32_t(controls_active) << 6) |
+      (uint32_t(touch_context.scoped_zoom) << 7);
+  gta4::android_progress::input_snapshot.store(
+      (uint64_t{uint32_t(epoch)} << 32) | input_flags, std::memory_order_relaxed);
+#endif
   // Native menu rows stay directly touchable when the gameplay overlay is
   // Off, including the native setting needed to turn it back on. Focus and
   // host/title modal ownership still gate every guest pointer transaction.

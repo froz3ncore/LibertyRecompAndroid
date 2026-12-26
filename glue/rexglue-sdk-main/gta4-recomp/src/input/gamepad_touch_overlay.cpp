@@ -22,7 +22,13 @@
 #include <rex/input/absolute_pointer.h>
 #include <rex/input/input.h>
 
-REXCVAR_DEFINE_STRING(gta4_touch_layout, "gamepad", "GTA IV/Input/Touch",
+#if defined(__ANDROID__)
+constexpr char kDefaultTouchLayout[] = "liberty";
+#else
+constexpr char kDefaultTouchLayout[] = "gamepad";
+#endif
+
+REXCVAR_DEFINE_STRING(gta4_touch_layout, kDefaultTouchLayout, "GTA IV/Input/Touch",
                       "On-screen touch controls: gamepad (fixed Xbox 360 controller), context "
                       "(context-sensitive layout), or liberty (XHYN mobile layout)")
     .allowed({"gamepad", "context", "liberty"});
@@ -52,7 +58,8 @@ std::atomic<int> g_android_touch_editor_request{-1};
 extern "C" void GTA4_AndroidRequestTouchEditor() {
   // Called from UpdateAndDrawLibertyTouchOverlay while state().mutex is held.
   // Never lock overlay state here; resolve the active context when polled on the UI thread.
-  g_android_touch_editor_request.store(8, std::memory_order_release);
+  g_android_touch_editor_request.store(gta4::input::kLibertyTouchEditorContextCount,
+                                       std::memory_order_release);
 }
 extern "C" void GTA4_AndroidTouchEditorClosed() {}
 
@@ -60,8 +67,9 @@ extern "C" JNIEXPORT __attribute__((used)) jint JNICALL
 Java_com_libertyrecomp_LibertyActivity_nativePollTouchEditorRequest(JNIEnv*, jclass) {
   int req = g_android_touch_editor_request.exchange(-1, std::memory_order_acq_rel);
   if (req < 0) return -1;
-  if (req == 8) req = gta4::input::LibertyTouchEditorContext();
-  return (req >= 0 && req <= 7) ? req : 0;
+  if (req == gta4::input::kLibertyTouchEditorContextCount)
+    req = gta4::input::LibertyTouchEditorContext();
+  return (req >= 0 && req < gta4::input::kLibertyTouchEditorContextCount) ? req : 0;
 }
 
 extern "C" JNIEXPORT __attribute__((used)) void JNICALL

@@ -45,6 +45,7 @@
 
 #if REX_PLATFORM_ANDROID
 #include <rex/ui/surface_android.h>
+#include "vulkan_postfx.inc"
 #endif
 #if REX_PLATFORM_GNU_LINUX
 #include <rex/ui/surface_gnulinux.h>
@@ -278,6 +279,18 @@ bool VulkanPresenter::PaintContext::Submission::InitializeDiagnosticSwapchainPro
   return true;
 }
 
+VulkanPresenter::VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
+                                 const VulkanDevice* vulkan_device, const UISamplers* ui_samplers)
+    : Presenter(host_gpu_loss_callback),
+      vulkan_device_(vulkan_device),
+      ui_samplers_(ui_samplers),
+      guest_output_image_refresher_submission_tracker_(vulkan_device),
+      ui_submission_tracker_(vulkan_device),
+      paint_context_(vulkan_device) {
+  assert_not_null(vulkan_device);
+  assert_not_null(ui_samplers);
+}
+
 VulkanPresenter::~VulkanPresenter() {
   // Destroy the swapchain after its images are not used for drawing anymore.
   // This is a confusing part in Vulkan, as vkQueuePresentKHR doesn't signal a
@@ -289,6 +302,9 @@ VulkanPresenter::~VulkanPresenter() {
   // and the vkQueuePresentKHR semaphore wait).
   // This will await completion of all paint submissions also.
   paint_context_.DestroySwapchainAndVulkanSurface();
+#if REX_PLATFORM_ANDROID
+  postfx_.reset();
+#endif
 
   // Await completion of the usage of everything before destroying anything
   // (paint submission completion already awaited).
@@ -2010,9 +2026,10 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   gpu_flight::Record("present.acquire-begin", uint64_t(uintptr_t(paint_context_.swapchain)),
                      current_paint_submission_index, tv_trace_provenance.submitted_frame,
                      uint64_t(uintptr_t(acquire_semaphore)), diagnostic_swapchain_epoch_);
-  VkResult acquire_result = dfn.vkAcquireNextImageKHR(
-      device, paint_context_.swapchain, acquire_timeout_nanoseconds, acquire_semaphore,
-      VK_NULL_HANDLE, &swapchain_image_index);
+  VkResult acquire_result = WatchGpuCall("vkAcquireNextImageKHR", [&] {
+    return dfn.vkAcquireNextImageKHR(device, paint_context_.swapchain, acquire_timeout_nanoseconds,
+                                    acquire_semaphore, VK_NULL_HANDLE, &swapchain_image_index);
+  });
   gpu_flight::Record("present.acquire-end", uint64_t(uintptr_t(paint_context_.swapchain)),
                      current_paint_submission_index, tv_trace_provenance.submitted_frame,
                      swapchain_image_index, diagnostic_swapchain_epoch_, int32_t(acquire_result));
@@ -2405,6 +2422,18 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
         paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
             current_paint_submission_index;
         paint_context_.guest_output_image_paint_last_submission = current_paint_submission_index;
+        auto first_effect_source = PaintContext::GuestOutputDescriptorSet(
+            PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
+            guest_output_image_paint_ref_index);
+#if REX_PLATFORM_ANDROID
+        if (!paint_context_.swapchain_is_hdr) {
+          if (!postfx_) postfx_ = std::make_unique<PostFx>(*this);
+          if (postfx_->Record(draw_command_buffer, *guest_output_image,
+                             current_paint_submission_index)) {
+            first_effect_source = PaintContext::kGuestOutputDescriptorSetPostFx;
+          }
+        }
+#endif
         VkViewport guest_output_viewport;
         guest_output_viewport.x = 0.0f;
         guest_output_viewport.y = 0.0f;
@@ -2499,9 +2528,7 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
             effect_src_descriptor_set = PaintContext::GuestOutputDescriptorSet(
                 PaintContext::kGuestOutputDescriptorSetIntermediate0Sampled + (i - 1));
           } else {
-            effect_src_descriptor_set = PaintContext::GuestOutputDescriptorSet(
-                PaintContext::kGuestOutputDescriptorSetGuestOutput0Sampled +
-                guest_output_image_paint_ref_index);
+            effect_src_descriptor_set = first_effect_source;
           }
           dfn.vkCmdBindDescriptorSets(
               draw_command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -2953,7 +2980,9 @@ Presenter::PaintResult VulkanPresenter::PaintAndPresentImpl(bool execute_ui_draw
   {
     const VulkanDevice::Queue::Acquisition queue_acquisition =
         vulkan_device_->AcquireQueue(paint_context_.present_queue_family, 0);
-    present_result = dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+    present_result = WatchGpuCall("vkQueuePresentKHR", [&] {
+      return dfn.vkQueuePresentKHR(queue_acquisition.queue(), &present_info);
+    });
   }
   if (rex::diagnostics::IsEnabled(rex::diagnostics::Category::kPresenter)) {
     REXLOG_INFO("FramePacer point=submit epoch={} id={} serial={} frame={} fps={} "
@@ -3558,12 +3587,25 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(GuestOutputPaintEffec
   stages[1].module = guest_output_paint_fs_[size_t(effect)];
   assert_true(stages[1].module != VK_NULL_HANDLE);
 
+  VkPipeline pipeline = CreateGuestOutputPipeline(
+      render_pass, guest_output_paint_pipeline_layouts_[GetGuestOutputPaintPipelineLayoutIndex(effect)],
+      stages, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP);
+  if (pipeline == VK_NULL_HANDLE) {
+    REXLOG_ERROR("VulkanPresenter: Failed to create the guest output painting pipeline for effect {}",
+                 size_t(effect));
+  }
+  return pipeline;
+}
+
+VkPipeline VulkanPresenter::CreateGuestOutputPipeline(
+    VkRenderPass render_pass, VkPipelineLayout layout,
+    const VkPipelineShaderStageCreateInfo (&stages)[2], VkPrimitiveTopology topology) {
   VkPipelineVertexInputStateCreateInfo vertex_input_state = {};
   vertex_input_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
 
   VkPipelineInputAssemblyStateCreateInfo input_assembly_state = {};
   input_assembly_state.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-  input_assembly_state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+  input_assembly_state.topology = topology;
 
   VkPipelineViewportStateCreateInfo viewport_state = {};
   viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -3614,8 +3656,7 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(GuestOutputPaintEffec
   pipeline_create_info.pDepthStencilState = nullptr;
   pipeline_create_info.pColorBlendState = &color_blend_state;
   pipeline_create_info.pDynamicState = &dynamic_state;
-  pipeline_create_info.layout =
-      guest_output_paint_pipeline_layouts_[GetGuestOutputPaintPipelineLayoutIndex(effect)];
+  pipeline_create_info.layout = layout;
   pipeline_create_info.renderPass = render_pass;
   pipeline_create_info.subpass = 0;
   pipeline_create_info.basePipelineHandle = VK_NULL_HANDLE;
@@ -3627,10 +3668,6 @@ VkPipeline VulkanPresenter::CreateGuestOutputPaintPipeline(GuestOutputPaintEffec
   VkPipeline pipeline;
   if (dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_create_info, nullptr,
                                     &pipeline) != VK_SUCCESS) {
-    REXLOG_ERROR(
-        "VulkanPresenter: Failed to create the guest output painting pipeline "
-        "for effect {}",
-        size_t(effect));
     return VK_NULL_HANDLE;
   }
   return pipeline;

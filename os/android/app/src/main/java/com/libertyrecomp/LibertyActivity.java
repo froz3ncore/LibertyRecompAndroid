@@ -1,5 +1,6 @@
 package com.libertyrecomp;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -84,6 +85,8 @@ public class LibertyActivity extends SDLActivity {
     /** driver.txt as found, for the launch report. */
     private String mDriverText;
     private File mDataRoot;
+    static final String EXTRA_SYSTEM_DRIVER_RETRY = "system_driver_retry";
+    private GpuWatchdog mGpuWatchdog;
     private static final String LAUNCH_REPORT = "last_launch.txt";
     /** Intent extra from the launcher's "Play (Debug Log)". */
     static final String EXTRA_DEBUG_LOG = "debug_log";
@@ -92,6 +95,12 @@ public class LibertyActivity extends SDLActivity {
     static final String EXTRA_ZH_FULL = "zh_full";
     static final String EXTRA_TRAINER = "single_player_trainer";
     static final String EXTRA_QUICK_RESUME = "quick_resume";
+    static final String EXTRA_START_EPISODE = "start_episode";
+    private String mStartEpisode;
+
+    static boolean isDirectEpisode(String episode) {
+        return "tlad".equals(episode) || "tbogt".equals(episode);
+    }
     private static native void nativeQuickResumeBackground(boolean background);
     private boolean mQuickResume;
     static native int nativeTrainerSubmit(int action, int arg0, int arg1);
@@ -197,6 +206,7 @@ public class LibertyActivity extends SDLActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (mGpuWatchdog != null) mGpuWatchdog.setForeground(hasWindowFocus());
         mTouchResumed = true;
         if (mTouchPanel != null) mTouchPanel.setRunning(true);
         if (mTouchGyro != null) mTouchGyro.setActive(hasWindowFocus());
@@ -209,6 +219,7 @@ public class LibertyActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        if (mGpuWatchdog != null) mGpuWatchdog.setForeground(false);
         mTouchResumed = false;
         if (mTouchEditorPollHandler != null) mTouchEditorPollHandler.removeCallbacks(mTouchEditorPollTick);
         if (mTouchPanel != null) mTouchPanel.setRunning(false);
@@ -235,6 +246,7 @@ public class LibertyActivity extends SDLActivity {
 
     @Override
     protected void onDestroy() {
+        if (mGpuWatchdog != null) mGpuWatchdog.stop();
         if (mTouchEditorPollHandler != null) mTouchEditorPollHandler.removeCallbacks(mTouchEditorPollTick);
         if (mTouchPanel != null) mTouchPanel.setRunning(false);
         if (mTouchGyro != null) mTouchGyro.setActive(false);
@@ -262,6 +274,23 @@ public class LibertyActivity extends SDLActivity {
             }
         }
         return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (!mDebugLog || mGpuWatchdog == null || isFinishing()) {
+            super.onBackPressed();
+            return;
+        }
+        boolean zh = Locale.getDefault().getLanguage().equals("zh");
+        new AlertDialog.Builder(this)
+                .setTitle(zh ? "保存现场并返回启动器？" : "Save diagnostics and return to the launcher?")
+                .setMessage(zh ? "游戏进程将结束，未保存的进度会丢失。"
+                        : "The game process will end. Unsaved progress will be lost.")
+                .setPositiveButton(zh ? "保存现场并退出" : "Save diagnostics and exit",
+                        (dialog, which) -> mGpuWatchdog.returnWithPlayerSnapshot())
+                .setNegativeButton(android.R.string.cancel, null)
+                .show();
     }
 
     // ---------------------------------------------------------------------
@@ -611,11 +640,17 @@ public class LibertyActivity extends SDLActivity {
         writeLaunchReport(status, reason);
         if (reason != null) {
             throw new UnsatisfiedLinkError(reason
-                    + "\n\nSupported GPUs: Qualcomm Adreno 6xx and 7xx, ARM Mali (experimental)."
-                    + "\nA report was saved to Android/data/" + getPackageName()
+                    + "\n\nA report was saved to Android/data/" + getPackageName()
                     + "/files/" + LAUNCH_REPORT + ".");
         }
         super.loadLibraries();
+        String activeDriver = mDriverMode;
+        try {
+            activeDriver = new org.json.JSONObject(status).optString("mode", mDriverMode);
+        } catch (org.json.JSONException ignored) {
+        }
+        mGpuWatchdog = new GpuWatchdog(this, mDataRoot, mDriverMode + " -> " + activeDriver,
+                mStartEpisode);
         if (mChineseTouchLabels) {
             try {
                 TouchLabels.install();
@@ -668,6 +703,7 @@ public class LibertyActivity extends SDLActivity {
                 .append(mDriverText == null ? "(none)" : "\"" + mDriverText + "\"")
                 .append(" -> ").append(mDriverMode).append('\n');
         report.append("driver status: ").append(driverStatus).append('\n');
+        if (mStartEpisode != null) report.append("start episode: ").append(mStartEpisode).append('\n');
         if (mDebugLog) {
             report.append("debug log: ")
                     .append(mDebugLogFile != null ? mDebugLogFile.getAbsolutePath() : "could not start")
@@ -713,7 +749,9 @@ public class LibertyActivity extends SDLActivity {
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
+        if (!hasFocus && mGpuWatchdog != null) mGpuWatchdog.setForeground(false);
         super.onWindowFocusChanged(hasFocus);
+        if (hasFocus && mTouchResumed && mGpuWatchdog != null) mGpuWatchdog.setForeground(true);
         if (mTouchGyro != null) mTouchGyro.setActive(hasFocus && mTouchResumed);
         if (hasFocus) {
             hideSystemBars();
@@ -774,6 +812,12 @@ public class LibertyActivity extends SDLActivity {
         // Adreno 650. env.txt may override it.
         setenv("TU_DEBUG", "sysmem");
         applyEnvironmentFile(new File(dataRoot, "env.txt"));
+        try {
+            PostFxSettings.prepare(this);
+            setenv("LIBERTY_POSTFX_DIR", PostFxSettings.directory(this).getAbsolutePath());
+        } catch (IOException error) {
+            Log.w(TAG, "Could not initialize FX filters", error);
+        }
         File argsFile = new File(dataRoot, "args.txt");
         if (!argsFile.isFile()) {
             // First launch: start from the tuned handheld profile bundled in
@@ -788,6 +832,12 @@ public class LibertyActivity extends SDLActivity {
         migrateConfig(new File(new File(dataRoot, "LibertyRecomp"), "native.toml"));
         boolean zhLocale = isChineseLocale();
         List<String> arguments = new ArrayList<>(Arrays.asList(readArguments(argsFile)));
+        String episode = getIntent() != null ? getIntent().getStringExtra(EXTRA_START_EPISODE) : null;
+        if (isDirectEpisode(episode)) {
+            mStartEpisode = episode;
+            arguments.removeIf(a -> a.equals("--gta4_start_episode") || a.startsWith("--gta4_start_episode="));
+            arguments.add("--gta4_start_episode=" + episode);
+        }
         boolean verifyMenu = getIntent() != null && getIntent().getBooleanExtra(EXTRA_ZH_MENU, false);
         boolean zhMenu = arguments.contains("--zh_menu_preview=true") || verifyMenu;
         arguments.removeIf(a -> a.startsWith("--zh_menu_preview="));
@@ -870,7 +920,8 @@ public class LibertyActivity extends SDLActivity {
         mTouchGyro = TouchGyroscope.fromArguments(this, arguments);
         mEnableTouchPanel = arguments.contains("--gta4_touch_layout=context")
                 && !arguments.contains("--touch_controls=off");
-        mLibertyTouchLayout = arguments.contains("--gta4_touch_layout=liberty");
+        mLibertyTouchLayout = arguments.contains("--gta4_touch_layout=liberty")
+                || arguments.stream().noneMatch(a -> a.startsWith("--gta4_touch_layout="));
         mArguments = arguments.toArray(new String[0]);
         String driver = readFirstLine(new File(dataRoot, "driver.txt"));
         mDriverText = driver;
@@ -880,10 +931,15 @@ public class LibertyActivity extends SDLActivity {
                     + driver.substring(DriverBridge.CUSTOM_PREFIX.length()).trim();
         } else if (lower.equals(DriverBridge.SYSTEM)) {
             mDriverMode = DriverBridge.SYSTEM;
+        } else if (lower.equals(DriverBridge.DIMENSITY)) {
+            mDriverMode = DriverBridge.DIMENSITY;
         } else if (lower.isEmpty()) {
             mDriverMode = isSystemPreferredDevice() ? DriverBridge.SYSTEM : DriverBridge.TURNIP;
         } else if (!lower.equals(DriverBridge.TURNIP)) {
             Log.w(TAG, "unknown driver.txt value \"" + driver + "\", using Turnip");
+        }
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_SYSTEM_DRIVER_RETRY, false)) {
+            mDriverMode = DriverBridge.SYSTEM;
         }
         Log.i(TAG, "data=" + dataRoot + " resources=" + resources
                 + " args=" + mArguments.length + " driver=" + mDriverMode);
@@ -1150,8 +1206,10 @@ public class LibertyActivity extends SDLActivity {
     // OSD on both debug launches and first launch with the bundled defaults.
     private static void applyDiagnostics(List<String> arguments, boolean debugLog) {
         if (debugLog) {
-            arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level="));
+            arguments.removeIf(a -> a.startsWith("--diagnostics") || a.startsWith("--log_level=")
+                    || a.startsWith("--log_flush_interval="));
             arguments.add("--log_level=info");
+            arguments.add("--log_flush_interval=1");
         } else {
             for (String argument : arguments) {
                 if (argument.startsWith("--diagnostics")) return;

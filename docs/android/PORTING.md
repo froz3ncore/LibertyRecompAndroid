@@ -124,12 +124,16 @@ Driver-specific problems found and fixed:
   NaN/Inf in the HDR targets. Such pipelines now get an empty fragment shader
   (`gta4_native_empty_fragment`).
 - **GPU hangs near water.** These were traced to one deferred light-volume pixel shader
-  (`2673E2AF`). Its draws are skipped (`gta4_native_skip_pixel_shaders`). A SPIR-V **loop
+  (`2673E2AF`). By default, its draws are skipped on Turnip and when the driver ID is
+  unavailable (`gta4_native_skip_pixel_shaders=auto`). A SPIR-V **loop
   watchdog** also bounds shader loops, so a runaway loop cannot hang the GPU.
 - **Turnip's `maxBoundDescriptorSets` is 4.** Descriptor sets were merged to fit, and shader
   constants moved to **UBO constant banks**.
-- **Never-signalled fences.** Fence waits are bounded, so a submission that never completes is
-  detected instead of freezing the game.
+- **Never-signalled fences.** The Adreno 830 workaround still waits in one-second
+  slices. A separate Android thread watches pending Vulkan calls while the game is
+  in the foreground. After 20 seconds in a monitored call, or a reported device
+  loss, it records `gpu_stall.txt` and exits the game process. The launcher offers
+  a one-time system driver retry.
 
 ## 4. Renderer performance
 

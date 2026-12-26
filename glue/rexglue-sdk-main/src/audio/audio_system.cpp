@@ -10,10 +10,7 @@
  */
 
 #if defined(__ANDROID__)
-#include <sys/resource.h>
-#include <android/log.h>
-#include <cerrno>
-#include <unistd.h>
+#include "android_audio_thread.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -48,7 +45,7 @@ REXCVAR_DEFINE_INT32(
     audio_maxqframes, REX_PLATFORM_ANDROID ? 32 : 64, "Audio",
     "Maximum buffered guest audio blocks (range 1-128). The backend selects the initial depth.");
 REXCVAR_DEFINE_BOOL(
-    audio_adaptive_rebuffer, false, "Audio",
+    audio_adaptive_rebuffer, REX_PLATFORM_ANDROID, "Audio",
     "Use adaptive post-underrun recovery rebuffering (~11-32 ms) instead of resuming on a single block");
 
 // As with normal Microsoft, there are like twelve different ways to access
@@ -126,18 +123,12 @@ void AudioSystem::WorkerThreadMain() {
   pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
 
-#if defined(__ANDROID__)
-  // Same reason as the macOS QoS above: render threads saturate the big
-  // cores, and an equal-priority audio producer underruns (crackling).
-  // -16 is Android's ANDROID_PRIORITY_AUDIO, which apps may request.
-  {
-    const int result = setpriority(PRIO_PROCESS, gettid(), -16);
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "audio-priority %s tid=%d result=%d errno=%d",
-                        "audio_system.cpp", int(gettid()), result, result ? errno : 0);
-  }
-#endif
   // Initialize driver and ringbuffer.
   Initialize();
+
+#if defined(__ANDROID__)
+  ConfigureAndroidAudioThread("audio_system.cpp");
+#endif
 
   // Main run loop.
   uint32_t diag_pump_count = 0;

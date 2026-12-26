@@ -19,6 +19,9 @@
 #include <jni.h>
 
 #include <rex/perf/counter.h>
+#include <rex/ui/vulkan/gpu_watchdog.h>
+
+#include "android_game_progress.h"
 
 namespace {
 
@@ -46,5 +49,29 @@ Java_com_libertyrecomp_LibertyActivity_nativeGetPerf(JNIEnv* env, jclass /*clazz
   jfloatArray out = env->NewFloatArray(6);
   if (out)
     env->SetFloatArrayRegion(out, 0, 6, values);
+  return out;
+}
+
+extern "C" JNIEXPORT __attribute__((used)) jstring JNICALL
+Java_com_libertyrecomp_GpuWatchdog_nativeFailure(JNIEnv* env, jclass, jlong foreground_ms) {
+  const auto failure = rex::ui::vulkan::GpuWatchdogCall::Failure(foreground_ms);
+  return failure.empty() ? nullptr : env->NewStringUTF(failure.c_str());
+}
+
+extern "C" JNIEXPORT __attribute__((used)) jlongArray JNICALL
+Java_com_libertyrecomp_GpuWatchdog_nativeGameProgress(JNIEnv* env, jclass) {
+  namespace progress = gta4::android_progress;
+  // Guest presents, entered/returned pairs in Stage order, then input epoch and flags.
+  jlong values[2 + 2 * progress::stages.size()];
+  values[0] = progress::guest_presents.load(std::memory_order_relaxed);
+  size_t index = 1;
+  for (const auto& stage : progress::stages) {
+    const auto returned = stage.returned.load(std::memory_order_acquire);
+    values[index++] = stage.entered.load(std::memory_order_relaxed);
+    values[index++] = returned;
+  }
+  values[index++] = static_cast<jlong>(progress::input_snapshot.load(std::memory_order_relaxed));
+  jlongArray out = env->NewLongArray(index);
+  if (out) env->SetLongArrayRegion(out, 0, index, values);
   return out;
 }

@@ -61,6 +61,56 @@ namespace rex {
 namespace ui {
 namespace vulkan {
 
+#if defined(__ANDROID__)
+namespace {
+constexpr uint64_t kGpuStallMs = 20000;
+std::mutex gpu_watchdog_mutex;
+GpuWatchdogCall* active_gpu_call = nullptr;
+const char* device_lost_operation = nullptr;
+}  // namespace
+
+GpuWatchdogCall::GpuWatchdogCall(const char* operation)
+    : operation_(operation), start_(std::chrono::steady_clock::now()) {
+  std::lock_guard lock(gpu_watchdog_mutex);
+  next_ = active_gpu_call;
+  if (next_) next_->previous_ = this;
+  active_gpu_call = this;
+}
+
+GpuWatchdogCall::~GpuWatchdogCall() {
+  std::lock_guard lock(gpu_watchdog_mutex);
+  if (next_) next_->previous_ = previous_;
+  if (previous_) {
+    previous_->next_ = next_;
+  } else {
+    active_gpu_call = next_;
+  }
+}
+
+void GpuWatchdogCall::Complete(VkResult result) {
+  if (result != VK_ERROR_DEVICE_LOST) return;
+  std::lock_guard lock(gpu_watchdog_mutex);
+  if (!device_lost_operation) device_lost_operation = operation_;
+}
+
+std::string GpuWatchdogCall::Failure(uint64_t foreground_ms) {
+  std::lock_guard lock(gpu_watchdog_mutex);
+  if (device_lost_operation) {
+    return std::string(device_lost_operation) + ": VK_ERROR_DEVICE_LOST";
+  }
+  if (foreground_ms < kGpuStallMs) return {};
+
+  const auto now = std::chrono::steady_clock::now();
+  for (auto* call = active_gpu_call; call; call = call->next_) {
+    const auto age = std::chrono::duration_cast<std::chrono::milliseconds>(now - call->start_);
+    if (age.count() >= static_cast<int64_t>(kGpuStallMs)) {
+      return std::string(call->operation_) + ": waiting " + std::to_string(age.count()) + " ms";
+    }
+  }
+  return {};
+}
+#endif
+
 #include "command_counters.inc"
 
 template <typename Structure, VkStructureType StructureType>
@@ -112,18 +162,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   ifn.vkGetPhysicalDeviceFeatures(physical_device, &supported_features);
 
   if (with_native_shader_support &&
-      properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+      properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+    // ZMOD Liberty: Vulkan 1.1 drivers work when they expose the Vulkan 1.2
+    // features the renderer uses as extensions (checked below).
     REXLOG_WARN(
-        "Vulkan device '{}' exposes API {}.{}, but Liberty native shaders require Vulkan 1.2",
+        "Vulkan device '{}' exposes API {}.{}, but Liberty native shaders require Vulkan 1.1",
         properties.deviceName, VK_VERSION_MAJOR(properties.apiVersion),
         VK_VERSION_MINOR(properties.apiVersion));
     return nullptr;
   }
   if (with_native_shader_support && !supported_features.shaderInt64) {
+    // Mali Edition: the shaders' 64-bit integers (buffer addresses) are lowered
+    // to 32-bit pairs when they load (util::LowerUnsupportedInt64).
     REXLOG_WARN(
-        "Vulkan device '{}' doesn't support shaderInt64 required by Liberty native shaders",
+        "Vulkan device '{}' has no shaderInt64: using the 64-bit integer fallback for shaders",
         properties.deviceName);
-    return nullptr;
   }
   if (with_native_shader_support && !supported_features.depthClamp) {
     REXLOG_WARN(
@@ -266,7 +319,6 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_STRUCT_EXTENSION(GOOGLE_display_timing)
   }
 
-  bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
   bool ext_1_1_KHR_maintenance1 = false;
   bool ext_1_2_KHR_shader_float_controls = false;
   bool ext_EXT_fragment_shader_interlock = false;
@@ -275,6 +327,32 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   if (get_physical_device_properties2_supported &&
       (with_gpu_emulation || with_native_shader_support)) {
     XE_UI_VULKAN_STRUCT_EXTENSION(EXT_depth_clip_control)
+  }
+  // ZMOD Liberty: on Vulkan 1.1 the native renderer's Vulkan 1.2 features come
+  // from the extensions that were promoted into 1.2. On 1.2+ these are core and
+  // the macros only mark them as available.
+  bool ext_1_2_KHR_sampler_mirror_clamp_to_edge = false;
+  bool ext_1_2_KHR_buffer_device_address = false;
+  bool ext_1_2_EXT_descriptor_indexing = false;
+  bool ext_1_2_KHR_shader_float16_int8 = false;
+  bool ext_1_2_KHR_create_renderpass2 = false;
+  bool ext_1_2_KHR_depth_stencil_resolve = false;
+  if (with_native_shader_support && get_physical_device_properties2_supported) {
+    // #258.
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_buffer_device_address, 1, 2)
+    // #162. Needs VK_KHR_maintenance3 (core in 1.1).
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(EXT_descriptor_indexing, 1, 2)
+    // #83.
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_shader_float16_int8, 1, 2)
+    // #15.
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_sampler_mirror_clamp_to_edge, 1, 2)
+  }
+  if (properties.apiVersion >= VK_API_VERSION_1_1) {
+    // VK_KHR_dynamic_rendering (requested above on 1.1+) depends on
+    // VK_KHR_depth_stencil_resolve, which depends on VK_KHR_create_renderpass2
+    // (#110, #200).
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_create_renderpass2, 1, 2)
+    XE_UI_VULKAN_LOCAL_PROMOTED_EXTENSION(KHR_depth_stencil_resolve, 1, 2)
   }
   if (with_gpu_emulation) {
     // #15.
@@ -382,6 +460,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
   }
 
+  if (properties.apiVersion < VK_API_VERSION_1_2) {
+    if (!ext_1_2_KHR_create_renderpass2) {
+      ext_1_2_KHR_depth_stencil_resolve = false;
+      std::erase_if(enabled_extensions, [](const char* name) {
+        return std::string_view(name) == VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME;
+      });
+    }
+    if (!ext_1_2_KHR_depth_stencil_resolve) {
+      device->extensions_.ext_1_3_KHR_dynamic_rendering = false;
+      std::erase_if(enabled_extensions, [](const char* name) {
+        return std::string_view(name) == VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME;
+      });
+    }
+  }
+
   const auto check_dlss_extensions = [&](const auto& requirements, bool& enabled,
                                           std::string& reason) {
     enabled = requirements.available;
@@ -427,6 +520,19 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   VulkanFeatures<VkPhysicalDeviceVulkan13Features,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES>
       features_1_3;
+  // Vulkan 1.1 devices: the per-extension forms of VkPhysicalDeviceVulkan12*,
+  // which cannot be chained below Vulkan 1.2.
+  VulkanFeatures<VkPhysicalDeviceBufferDeviceAddressFeatures,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES>
+      features_1_2_KHR_buffer_device_address;
+  VulkanFeatures<VkPhysicalDeviceDescriptorIndexingFeatures,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES>
+      features_1_2_EXT_descriptor_indexing;
+  VkPhysicalDeviceDescriptorIndexingProperties properties_1_2_EXT_descriptor_indexing = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES};
+  VulkanFeatures<VkPhysicalDeviceShaderFloat16Int8Features,
+                 VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES>
+      features_1_2_KHR_shader_float16_int8;
   VulkanFeatures<VkPhysicalDevicePortabilitySubsetFeaturesKHR,
                  VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PORTABILITY_SUBSET_FEATURES_KHR>
       features_KHR_portability_subset;
@@ -471,6 +577,18 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
       features_1_2.Link(supported_features_2, device_create_info);
       properties_1_2.pNext = properties_2.pNext;
       properties_2.pNext = &properties_1_2;
+    } else {
+      if (ext_1_2_KHR_buffer_device_address) {
+        features_1_2_KHR_buffer_device_address.Link(supported_features_2, device_create_info);
+      }
+      if (ext_1_2_EXT_descriptor_indexing) {
+        features_1_2_EXT_descriptor_indexing.Link(supported_features_2, device_create_info);
+        properties_1_2_EXT_descriptor_indexing.pNext = properties_2.pNext;
+        properties_2.pNext = &properties_1_2_EXT_descriptor_indexing;
+      }
+      if (ext_1_2_KHR_shader_float16_int8) {
+        features_1_2_KHR_shader_float16_int8.Link(supported_features_2, device_create_info);
+      }
     }
     if (properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
       features_1_3.Link(supported_features_2, device_create_info);
@@ -523,6 +641,38 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     ifn.vkGetPhysicalDeviceFeatures2(physical_device, &supported_features_2);
   }
 
+  if (properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 2, 0)) {
+    // Mirror the extension features into the Vulkan 1.2 structure so the
+    // checks below read the same fields on every API version. features_1_2 is
+    // never chained on these devices; the extension structures are enabled.
+    auto& f12 = features_1_2.supported;
+    const auto& bda = features_1_2_KHR_buffer_device_address.supported;
+    const auto& di = features_1_2_EXT_descriptor_indexing.supported;
+    f12.bufferDeviceAddress = ext_1_2_KHR_buffer_device_address ? bda.bufferDeviceAddress
+                                                                : VK_FALSE;
+    if (ext_1_2_EXT_descriptor_indexing) {
+      f12.runtimeDescriptorArray = di.runtimeDescriptorArray;
+      f12.descriptorBindingPartiallyBound = di.descriptorBindingPartiallyBound;
+      f12.descriptorBindingSampledImageUpdateAfterBind =
+          di.descriptorBindingSampledImageUpdateAfterBind;
+      f12.descriptorBindingUpdateUnusedWhilePending = di.descriptorBindingUpdateUnusedWhilePending;
+      f12.descriptorBindingVariableDescriptorCount = di.descriptorBindingVariableDescriptorCount;
+    }
+    f12.shaderFloat16 = ext_1_2_KHR_shader_float16_int8
+                            ? features_1_2_KHR_shader_float16_int8.supported.shaderFloat16
+                            : VK_FALSE;
+    f12.samplerMirrorClampToEdge = ext_1_2_KHR_sampler_mirror_clamp_to_edge ? VK_TRUE : VK_FALSE;
+    f12.timelineSemaphore = VK_FALSE;
+    if (with_native_shader_support) {
+      REXLOG_INFO(
+          "Vulkan 1.1 device '{}': VK_KHR_buffer_device_address={} VK_EXT_descriptor_indexing={} "
+          "VK_KHR_shader_float16_int8={} VK_KHR_depth_stencil_resolve={}",
+          properties.deviceName, ext_1_2_KHR_buffer_device_address,
+          ext_1_2_EXT_descriptor_indexing, ext_1_2_KHR_shader_float16_int8,
+          ext_1_2_KHR_depth_stencil_resolve);
+    }
+  }
+
   if (with_native_shader_support &&
       (!features_1_2.supported.runtimeDescriptorArray ||
        !features_1_2.supported.descriptorBindingPartiallyBound ||
@@ -540,6 +690,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
         properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 3, 0)
             ? features_1_3.supported.dynamicRendering != VK_FALSE
             : device->extensions_.ext_1_3_KHR_dynamic_rendering &&
+                  ext_1_2_KHR_depth_stencil_resolve &&
                   features_1_3_KHR_dynamic_rendering.supported.dynamicRendering != VK_FALSE;
     if (!dynamic_rendering_supported) {
       REXLOG_WARN("Vulkan device '{}' doesn't support dynamic rendering required by the native "
@@ -795,6 +946,19 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxPerStageUpdateAfterBindResources)
     XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxDescriptorSetUpdateAfterBindSamplers)
     XE_UI_VULKAN_PROPERTY_2(properties_1_2, maxDescriptorSetUpdateAfterBindSampledImages)
+  } else if (ext_1_2_EXT_descriptor_indexing) {
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxUpdateAfterBindDescriptorsInAllPools)
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxPerStageDescriptorUpdateAfterBindSamplers)
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxPerStageDescriptorUpdateAfterBindSampledImages)
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxPerStageUpdateAfterBindResources)
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxDescriptorSetUpdateAfterBindSamplers)
+    XE_UI_VULKAN_PROPERTY_2(properties_1_2_EXT_descriptor_indexing,
+                            maxDescriptorSetUpdateAfterBindSampledImages)
   }
   XE_UI_VULKAN_LIMIT(maxVertexOutputComponents)
   XE_UI_VULKAN_LIMIT(maxVertexInputBindings)
@@ -900,6 +1064,29 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   } else {
     if (ext_1_2_KHR_sampler_mirror_clamp_to_edge) {
       XE_UI_VULKAN_FEATURE_IMPLIED(samplerMirrorClampToEdge)
+    }
+    if (with_native_shader_support) {
+      // Vulkan 1.1: the same features through their extension structures.
+      auto& f12 = features_1_2.supported;
+      if (ext_1_2_KHR_shader_float16_int8) {
+        XE_UI_VULKAN_FEATURE_2(features_1_2_KHR_shader_float16_int8, shaderFloat16);
+      }
+      if (ext_1_2_EXT_descriptor_indexing) {
+        XE_UI_VULKAN_FEATURE_2(features_1_2_EXT_descriptor_indexing, runtimeDescriptorArray);
+        XE_UI_VULKAN_FEATURE_2(features_1_2_EXT_descriptor_indexing,
+                               descriptorBindingPartiallyBound);
+        XE_UI_VULKAN_FEATURE_2(features_1_2_EXT_descriptor_indexing,
+                               descriptorBindingSampledImageUpdateAfterBind);
+        XE_UI_VULKAN_FEATURE_2(features_1_2_EXT_descriptor_indexing,
+                               descriptorBindingUpdateUnusedWhilePending);
+        device->properties_.descriptorBindingSamplerUpdateAfterBind =
+            f12.descriptorBindingSampledImageUpdateAfterBind;
+        XE_UI_VULKAN_FEATURE_2(features_1_2_EXT_descriptor_indexing,
+                               descriptorBindingVariableDescriptorCount);
+      }
+      if (ext_1_2_KHR_buffer_device_address) {
+        XE_UI_VULKAN_FEATURE_2(features_1_2_KHR_buffer_device_address, bufferDeviceAddress);
+      }
     }
   }
 
@@ -1073,6 +1260,21 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     }
     if (device->extensions_.ext_1_1_KHR_bind_memory2) {
 #include <rex/ui/vulkan/functions/device_1_1_khr_bind_memory2.inc>
+    }
+  }
+  if (properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 2, 0) &&
+      properties.apiVersion >= VK_MAKE_API_VERSION(0, 1, 1, 0)) {
+    // ZMOD Liberty, Vulkan 1.1: vkGetDescriptorSetLayoutSupport is core 1.1,
+    // vkGetBufferDeviceAddress comes from VK_KHR_buffer_device_address.
+    // vkWaitSemaphores / vkGetSemaphoreCounterValue are only used with the
+    // separate native queue, which needs timeline semaphores (Vulkan 1.2).
+    functions_loaded &= (dfn.vkGetDescriptorSetLayoutSupport = PFN_vkGetDescriptorSetLayoutSupport(
+                             ifn.vkGetDeviceProcAddr(device->device_,
+                                                     "vkGetDescriptorSetLayoutSupport"))) != nullptr;
+    if (ext_1_2_KHR_buffer_device_address) {
+      functions_loaded &= (dfn.vkGetBufferDeviceAddress = PFN_vkGetBufferDeviceAddress(
+                               ifn.vkGetDeviceProcAddr(device->device_,
+                                                       "vkGetBufferDeviceAddressKHR"))) != nullptr;
     }
   }
   if (properties.apiVersion < VK_MAKE_API_VERSION(0, 1, 3, 0)) {

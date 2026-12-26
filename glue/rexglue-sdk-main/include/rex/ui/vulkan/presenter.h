@@ -463,8 +463,14 @@ class VulkanPresenter final : public Presenter {
       kGuestOutputDescriptorSetIntermediate0Sampled =
           kGuestOutputDescriptorSetGuestOutput0Sampled + kGuestOutputMailboxSize,
 
-      kGuestOutputDescriptorSetCount =
+      kGuestOutputDescriptorSetIntermediateEnd =
           kGuestOutputDescriptorSetIntermediate0Sampled + kMaxGuestOutputPaintEffects - 1,
+#if defined(__ANDROID__)
+      kGuestOutputDescriptorSetPostFx = kGuestOutputDescriptorSetIntermediateEnd,
+      kGuestOutputDescriptorSetCount,
+#else
+      kGuestOutputDescriptorSetCount = kGuestOutputDescriptorSetIntermediateEnd,
+#endif
     };
 
     struct UISetupCommandBuffer {
@@ -583,16 +589,7 @@ class VulkanPresenter final : public Presenter {
   };
 
   explicit VulkanPresenter(HostGpuLossCallback host_gpu_loss_callback,
-                           const VulkanDevice* vulkan_device, const UISamplers* ui_samplers)
-      : Presenter(host_gpu_loss_callback),
-        vulkan_device_(vulkan_device),
-        ui_samplers_(ui_samplers),
-        guest_output_image_refresher_submission_tracker_(vulkan_device),
-        ui_submission_tracker_(vulkan_device),
-        paint_context_(vulkan_device) {
-    assert_not_null(vulkan_device);
-    assert_not_null(ui_samplers);
-  }
+                           const VulkanDevice* vulkan_device, const UISamplers* ui_samplers);
 
   bool InitializeSurfaceIndependent();
   void PollPresentationTiming() override;
@@ -627,7 +624,14 @@ class VulkanPresenter final : public Presenter {
 
   [[nodiscard]] VkPipeline CreateGuestOutputPaintPipeline(GuestOutputPaintEffect effect,
                                                           VkRenderPass render_pass);
+  [[nodiscard]] VkPipeline CreateGuestOutputPipeline(
+      VkRenderPass render_pass, VkPipelineLayout layout,
+      const VkPipelineShaderStageCreateInfo (&stages)[2], VkPrimitiveTopology topology);
 
+#if defined(__ANDROID__)
+  struct PostFx;
+  std::unique_ptr<PostFx> postfx_;
+#endif
 
   const VulkanDevice* vulkan_device_;
   const UISamplers* ui_samplers_;

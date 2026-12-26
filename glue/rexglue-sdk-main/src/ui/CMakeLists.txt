@@ -127,6 +127,31 @@ elseif(ANDROID)
     target_link_libraries(rexui PRIVATE android)
 endif()
 
+if(ANDROID AND REXGLUE_USE_VULKAN)
+    set(RESHADE_FX_DIR "${REXGLUE_ROOT}/thirdparty/reshade-fx")
+    add_library(liberty_fx SHARED
+        vulkan/postfx_compiler.cpp
+        vulkan/postfx_jni.cpp
+        ${RESHADE_FX_DIR}/effect_codegen_spirv.cpp
+        ${RESHADE_FX_DIR}/effect_expression.cpp
+        ${RESHADE_FX_DIR}/effect_lexer.cpp
+        ${RESHADE_FX_DIR}/effect_parser_exp.cpp
+        ${RESHADE_FX_DIR}/effect_parser_stmt.cpp
+        ${RESHADE_FX_DIR}/effect_preprocessor.cpp
+        ${RESHADE_FX_DIR}/effect_symbol_table.cpp
+    )
+    set_target_properties(liberty_fx PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(liberty_fx PRIVATE
+        "${RESHADE_FX_DIR}"
+        "${REXGLUE_ROOT}/thirdparty/spirv-headers/include/spirv/unified1"
+        "${REXGLUE_ROOT}/thirdparty/inja/third_party/include"
+    )
+    target_compile_options(liberty_fx PRIVATE -fvisibility=hidden)
+    target_link_libraries(liberty_fx PRIVATE SPIRV-Tools-static)
+    target_link_options(liberty_fx PRIVATE -Wl,--exclude-libs,ALL)
+    target_link_libraries(rexui PRIVATE liberty_fx)
+endif()
+
 # FSR 1 EASU/RCAS is implemented by checked-in shader bytecode and does not
 # require the optional FidelityFX temporal runtime. This definition is public
 # because it changes types declared by rex/ui/presenter.h.

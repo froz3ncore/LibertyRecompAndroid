@@ -20,6 +20,7 @@
 
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/audio_rebuffer_policy.h>
+#include <rex/audio/sdl/aaudio_diagnostics.h>
 #include <rex/thread.h>
 
 #include <SDL3/SDL.h>
@@ -72,6 +73,18 @@ class SDLAudioDriver : public AudioDriver {
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
   uint32_t guest_zero_frames_ = 0;
+  std::chrono::steady_clock::time_point last_submit_{};
+  std::chrono::microseconds max_producer_gap_{};
+  uint32_t producer_gap_samples_ = 0;
+  uint32_t empty_blocks_ = 0;
+  uint32_t refill_blocks_ = 0;
+  uint32_t played_blocks_ = 0;
+  uint32_t submit_errors_ = 0;
+  uint32_t credit_release_max_ = 0;
+  RexSdlAAudioDiagnostics* aaudio_diagnostics_ = nullptr;
+  uint32_t last_output_underruns_ = 0;
+  uint32_t last_output_missed_frames_ = 0;
+  std::chrono::steady_clock::time_point next_report_{};
 };
 
 }  // namespace rex::audio::sdl

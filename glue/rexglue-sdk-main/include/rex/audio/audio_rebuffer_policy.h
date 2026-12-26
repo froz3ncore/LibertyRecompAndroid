@@ -17,8 +17,8 @@ class AudioRebufferPolicy {
   struct Config {
     uint32_t min_blocks = 2;              // ~10.7 ms
     uint32_t max_blocks = 6;              // ~32.0 ms
-    uint32_t max_wait_callbacks = 24;     // Safety valve so sparse audio never hangs
-    uint32_t clean_callbacks_to_decay = 256;
+    uint32_t max_wait_blocks = 6;         // ~32 ms even when SDL requests a large batch
+    uint32_t clean_blocks_to_decay = 512;
   };
 
   explicit AudioRebufferPolicy(uint32_t max_queue_blocks = 32)
@@ -32,46 +32,46 @@ class AudioRebufferPolicy {
   void Reset() {
     rebuffering_ = false;
     recent_underrun_ = false;
-    wait_callbacks_ = 0;
-    clean_callbacks_ = 0;
+    waited_blocks_ = 0;
+    clean_blocks_ = 0;
     target_blocks_ = config_.min_blocks;
   }
 
-  // Called when the queue is empty on a playback callback.
-  void OnUnderrun() {
-    clean_callbacks_ = 0;
+  void OnUnderrun(uint32_t silent_blocks = 1) {
+    clean_blocks_ = 0;
     if (!rebuffering_) {
       rebuffering_ = true;
-      wait_callbacks_ = 0;
+      waited_blocks_ = 0;
       ++underrun_events_;
       if (recent_underrun_) {
         target_blocks_ = std::min(config_.max_blocks, target_blocks_ + 1);
       }
       recent_underrun_ = true;
-    } else {
-      ++wait_callbacks_;
     }
+    waited_blocks_ = std::min(config_.max_wait_blocks, waited_blocks_ + silent_blocks);
   }
 
-  // Called when queued_blocks > 0. Returns true if the driver should hold
-  // silence until the recovery cushion accumulates, or false to pop and play.
-  bool ShouldHoldForRebuffer(uint32_t queued_blocks) {
+  // Empty queues already emit silence. Limit only the extra silence inserted
+  // while real audio is waiting, so a large platform callback cannot extend it.
+  uint32_t RecoverySilenceBlocks(uint32_t queued_blocks, uint32_t requested_blocks) {
     if (!rebuffering_) {
-      return false;
+      return 0;
     }
-    if (queued_blocks >= target_blocks_ || wait_callbacks_ >= config_.max_wait_callbacks) {
+    if (queued_blocks >= target_blocks_ || waited_blocks_ >= config_.max_wait_blocks) {
       rebuffering_ = false;
-      wait_callbacks_ = 0;
-      return false;
+      waited_blocks_ = 0;
+      return 0;
     }
-    ++wait_callbacks_;
-    return true;
+    const uint32_t silence = std::min(requested_blocks, config_.max_wait_blocks - waited_blocks_);
+    waited_blocks_ += silence;
+    return silence;
   }
 
   // Called after a non-silent playback callback completes.
-  void OnPlaybackBlocks(uint32_t /*blocks_played*/) {
-    if (++clean_callbacks_ >= config_.clean_callbacks_to_decay) {
-      clean_callbacks_ = 0;
+  void OnPlaybackBlocks(uint32_t blocks_played) {
+    clean_blocks_ += blocks_played;
+    if (clean_blocks_ >= config_.clean_blocks_to_decay) {
+      clean_blocks_ = 0;
       if (target_blocks_ > config_.min_blocks) {
         --target_blocks_;
       } else {
@@ -91,8 +91,8 @@ class AudioRebufferPolicy {
     const uint32_t ceiling = std::max<uint32_t>(1, max_queue_blocks_ / 2);
     config_.max_blocks = std::clamp<uint32_t>(config_.max_blocks, 1, ceiling);
     config_.min_blocks = std::clamp<uint32_t>(config_.min_blocks, 1, config_.max_blocks);
-    config_.max_wait_callbacks = std::max<uint32_t>(1, config_.max_wait_callbacks);
-    config_.clean_callbacks_to_decay = std::max<uint32_t>(1, config_.clean_callbacks_to_decay);
+    config_.max_wait_blocks = std::max<uint32_t>(1, config_.max_wait_blocks);
+    config_.clean_blocks_to_decay = std::max<uint32_t>(1, config_.clean_blocks_to_decay);
   }
 
   uint32_t max_queue_blocks_ = 32;
@@ -100,8 +100,8 @@ class AudioRebufferPolicy {
   bool rebuffering_ = false;
   bool recent_underrun_ = false;
   uint32_t target_blocks_ = 2;
-  uint32_t wait_callbacks_ = 0;
-  uint32_t clean_callbacks_ = 0;
+  uint32_t waited_blocks_ = 0;
+  uint32_t clean_blocks_ = 0;
   uint64_t underrun_events_ = 0;
 };
 

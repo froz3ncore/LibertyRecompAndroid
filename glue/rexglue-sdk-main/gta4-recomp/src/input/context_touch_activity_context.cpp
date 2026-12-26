@@ -64,8 +64,12 @@ bool ValidProgram(const Reader& read, uint32_t program, const TouchActivityProfi
 TouchActivitySnapshot ReadTouchActivityFacts(const TouchContextMemory& memory,
                                              const TouchContextSnapshot& context) noexcept {
   if (!context.valid || !context.playing || !context.native_input_allowed || context.loading ||
-      context.cutscene || context.frontend || context.map ||
-      (!context.minigame_active && context.gameplay_allowed)) return {};
+      context.cutscene || context.frontend || context.map) return {};
+  const bool passenger = context.base_mode == ContextTouchMode::kVehiclePassenger;
+  const bool normal_gameplay = !context.minigame_active && context.gameplay_allowed;
+  // A taxi ride can accept input while the normal player controls are enabled.
+  // Only its verified script gets to claim a layout in that case.
+  if (normal_gameplay && !passenger) return {};
   const Reader read{memory};
   const auto episode = read.Read<uint32_t>(kEpisode);
   if (!episode || *episode > 2) return {};
@@ -74,7 +78,8 @@ TouchActivitySnapshot ReadTouchActivityFacts(const TouchContextMemory& memory,
   bool any = false;
   for (size_t i = 0; i < admitted.size(); ++i) {
     const auto& p = kTouchActivityProfiles[i];
-    admitted[i] = p.episode == *episode && ValidProgram(read, registered[i], p);
+    admitted[i] = p.episode == *episode && (!normal_gameplay || p.kind == TouchActivityKind::kTaxi) &&
+                  ValidProgram(read, registered[i], p);
     any |= admitted[i];
   }
   if (!any) return {};
@@ -89,7 +94,9 @@ TouchActivitySnapshot ReadTouchActivityFacts(const TouchContextMemory& memory,
     if (!key) continue;
     for (size_t profile = 0; profile < admitted.size(); ++profile) {
       if (!admitted[profile] || kTouchActivityProfiles[profile].program_key != *key) continue;
-      auto candidate = ReadThread(read, *thread, profile, context.minigame_active, context.gameplay_allowed);
+      const bool seated_taxi = passenger && kTouchActivityProfiles[profile].kind == TouchActivityKind::kTaxi;
+      auto candidate = ReadThread(read, *thread, profile, context.minigame_active || seated_taxi,
+                                  context.gameplay_allowed);
       if (!candidate.valid) continue;
       // Conflicting owners are not resolved by table order. Keep the original
       // generic query UI until a unique, verified activity is identifiable.

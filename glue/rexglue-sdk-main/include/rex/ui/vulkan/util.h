@@ -147,6 +147,11 @@ bool CreateDedicatedAllocationImage(const VulkanDevice* vulkan_device,
 bool RewriteUnsupportedClipCullDistances(const VulkanDevice* vulkan_device, const uint32_t* code,
                                          size_t code_size_bytes, std::vector<uint32_t>& rewritten);
 
+bool LowerUnsupportedInt64(const uint32_t* code, size_t word_count,
+                          std::vector<uint32_t>& lowered);
+bool DowngradeSpirvTo13(const uint32_t* code, size_t word_count,
+                      std::vector<uint32_t>& downgraded);
+
 // Explicitly accepting const uint32_t* to make sure attention is paid to the
 // alignment where this is called for safety on different host architectures.
 inline VkShaderModule CreateShaderModule(const VulkanDevice* const vulkan_device,
@@ -155,6 +160,26 @@ inline VkShaderModule CreateShaderModule(const VulkanDevice* const vulkan_device
   if (RewriteUnsupportedClipCullDistances(vulkan_device, code, code_size_bytes, rewritten)) {
     code = rewritten.data();
     code_size_bytes = rewritten.size() * sizeof(uint32_t);
+  }
+  std::vector<uint32_t> lowered;
+  if (!vulkan_device->properties().shaderInt64 && code_size_bytes >= 5 * sizeof(uint32_t)) {
+    if (!LowerUnsupportedInt64(code, code_size_bytes / sizeof(uint32_t), lowered)) {
+      return VK_NULL_HANDLE;
+    }
+    if (!lowered.empty()) {
+      code = lowered.data();
+      code_size_bytes = lowered.size() * sizeof(uint32_t);
+    }
+  }
+  std::vector<uint32_t> downgraded;
+  if (vulkan_device->properties().apiVersion >= VK_API_VERSION_1_1 &&
+      vulkan_device->properties().apiVersion < VK_API_VERSION_1_2 &&
+      code_size_bytes >= 5 * sizeof(uint32_t) && code[1] > 0x00010300) {
+    if (!DowngradeSpirvTo13(code, code_size_bytes / sizeof(uint32_t), downgraded)) {
+      return VK_NULL_HANDLE;
+    }
+    code = downgraded.data();
+    code_size_bytes = downgraded.size() * sizeof(uint32_t);
   }
   VkShaderModuleCreateInfo shader_module_create_info;
   shader_module_create_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;

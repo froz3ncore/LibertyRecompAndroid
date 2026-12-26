@@ -390,8 +390,9 @@ REXCVAR_DEFINE_UINT32(gta4_native_loop_watchdog_budget, 16384, "GTA IV/Graphics/
 // PS 2673E2AF (VS 0872615B, an 8400-vertex deferred light volume) hangs the
 // Adreno 650 under Turnip near water and at the bridge (VFD/VBIF busy, SP idle);
 // with it skipped, five dives and bridge play stayed clean.
-REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "2673E2AF", "GTA IV/Graphics/Native Renderer",
-                      "Comma-separated pixel shader hash prefixes whose draws are not recorded");
+REXCVAR_DEFINE_STRING(gta4_native_skip_pixel_shaders, "auto", "GTA IV/Graphics/Native Renderer",
+                      "auto applies the Turnip light-volume workaround; a comma-separated list "
+                      "sets shader hash prefixes to skip, and an empty value skips none");
 REXCVAR_DEFINE_UINT32(gta4_native_debug_skip_gpu_range, 0, "GTA IV/Diagnostics",
                       "TEMP: skip draws of one GPU range (performance::GpuRange + 1; 0 = none)");
 REXCVAR_DEFINE_BOOL(gta4_native_reuse_lighting_real, true, "GTA IV/Graphics/Native Renderer",
@@ -425,6 +426,8 @@ REXCVAR_DEFINE_STRING(
 REXCVAR_DEFINE_BOOL(
     gta4_native_pipeline_prewarm, true, "GTA IV/Graphics/Native Renderer",
     "Compile draw pipelines on the render worker as draw commands arrive, before frame recording");
+REXCVAR_DEFINE_BOOL(gta4_native_pipeline_lookahead, false, "GTA IV/Graphics/Native Renderer",
+                    "Prepare upcoming draw pipelines with a bounded recorder-thread lookahead");
 REXCVAR_DEFINE_BOOL(gta4_native_startup_prewarm, false, "GTA IV/Graphics/Native Renderer",
                     "Preload frequent shaders from learned pipelines at startup")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -10225,7 +10228,9 @@ bool Gta4NativeGraphicsSystem::RecoverFailedNativeFrameRecording() {
       std::vector<ui::vulkan::VulkanDevice::Queue::Acquisition> queues;
       for (const auto& family : vulkan_device->queue_families())
         for (const auto& queue : family.queues) queues.emplace_back(queue->Acquire());
-      return dfn.vkDeviceWaitIdle(device);
+      return ui::vulkan::WatchGpuCall("vkDeviceWaitIdle", [&] {
+        return dfn.vkDeviceWaitIdle(device);
+      });
     }();
     gpu_flight::Record("native.device-idle-end", NativeVulkanHandleIdentity(device),
                        secondary_command_buffer_submission_, active_texture_frame_, 0, 0,
@@ -16463,12 +16468,9 @@ bool Gta4NativeGraphicsSystem::CreateTextureDetileObjects() {
       VK_SUCCESS) {
     return false;
   }
-  VkShaderModuleCreateInfo module_info{};
-  module_info.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-  module_info.codeSize = sizeof(gta4_native_texture_detile_cs);
-  module_info.pCode = gta4_native_texture_detile_cs;
-  VkShaderModule module = VK_NULL_HANDLE;
-  if (dfn.vkCreateShaderModule(device, &module_info, nullptr, &module) != VK_SUCCESS) {
+  const VkShaderModule module = ui::vulkan::util::CreateShaderModule(
+      vulkan_device, gta4_native_texture_detile_cs, sizeof(gta4_native_texture_detile_cs));
+  if (module == VK_NULL_HANDLE) {
     return false;
   }
   VkComputePipelineCreateInfo pipeline_info{};
@@ -21693,72 +21695,156 @@ bool Gta4NativeGraphicsSystem::TransitionRenderingTarget(VkCommandBuffer command
   return true;
 }
 
-void Gta4NativeGraphicsSystem::TryPrewarmDrawPipeline(const NativeCommand& command) {
-  if (!REXCVAR_GET(gta4_native_pipeline_prewarm) || !pipeline_layout_ || !command.pipeline_state ||
-      !command.pipeline_state->vertex_shader_resource ||
-      !command.pipeline_state->vertex_declaration_resource) {
-    return;
-  }
-
-  const bool has_explicit_target =
-      command.pipeline_state->depth_stencil.handle ||
-      std::any_of(command.pipeline_state->render_targets.begin(),
-                  command.pipeline_state->render_targets.end(),
-                  [](const SurfaceDescriptor& descriptor) { return descriptor.handle != 0; });
-  if (!has_explicit_target) {
-    // Presenter-only pipelines need the acquired swapchain format and extent;
-    // their synchronous fallback remains in the recording path.
-    return;
-  }
-
-  uint32_t primitive_type = 0;
-  uint32_t user_pointer_stride = 0;
-  bool primitive_restart_enable = false;
+bool Gta4NativeGraphicsSystem::DecodePipelineDrawParameters(const NativeCommand& command,
+                                                          PipelineDrawParameters& parameters) {
   switch (command.type) {
     case CommandType::kDrawPrimitive: {
       DrawPrimitiveCommand draw{};
       std::memcpy(&draw, command.bytes.data(), sizeof(draw));
-      primitive_type = draw.primitive_type;
+      parameters.primitive_type = draw.primitive_type;
       break;
     }
     case CommandType::kDrawPrimitiveUp: {
       DrawPrimitiveUpCommand draw{};
       std::memcpy(&draw, command.bytes.data(), sizeof(draw));
-      primitive_type = draw.primitive_type;
-      user_pointer_stride = draw.stride;
+      parameters.primitive_type = draw.primitive_type;
+      parameters.user_pointer_stride = draw.stride;
       break;
     }
     case CommandType::kDrawIndexedPrimitive: {
       DrawIndexedPrimitiveCommand draw{};
       std::memcpy(&draw, command.bytes.data(), sizeof(draw));
-      primitive_type = draw.primitive_type;
+      parameters.primitive_type = draw.primitive_type;
       if (!command.index_buffer) {
-        return;
+        return false;
       }
       const bool index32 = (command.index_buffer->flags & kIndex32Flag) != 0;
       const VkPrimitiveTopology topology = ConvertPrimitiveTopology(draw.primitive_type);
       const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
                          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN;
-      primitive_restart_enable = draw.primitive_restart_enabled && strip &&
-                                 (index32 || draw.primitive_restart_index <= UINT16_MAX);
+      parameters.primitive_restart_enable = draw.primitive_restart_enabled && strip &&
+                                            (index32 || draw.primitive_restart_index <= UINT16_MAX);
       break;
     }
     default:
-      return;
+      return false;
   }
 
-  if (ConvertPrimitiveTopology(primitive_type) == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {
-    // Recording reports the missing point-sprite translation. Do not allocate
-    // title surfaces or attempt to prewarm an invalid point-list pipeline.
-    return;
+  // Recording reports the missing point-sprite translation.
+  return ConvertPrimitiveTopology(parameters.primitive_type) != VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
+}
+
+bool Gta4NativeGraphicsSystem::TryPrewarmDrawPipeline(const NativeCommand& command) {
+  if (!REXCVAR_GET(gta4_native_pipeline_prewarm) || !pipeline_layout_ || !command.pipeline_state ||
+      !command.pipeline_state->vertex_shader_resource ||
+      !command.pipeline_state->vertex_declaration_resource) {
+    return false;
   }
+  const bool has_explicit_target =
+      command.pipeline_state->depth_stencil.handle ||
+      std::any_of(command.pipeline_state->render_targets.begin(),
+                  command.pipeline_state->render_targets.end(),
+                  [](const SurfaceDescriptor& descriptor) { return descriptor.handle != 0; });
+  PipelineDrawParameters parameters;
+  if (!has_explicit_target || !DecodePipelineDrawParameters(command, parameters)) {
+    // Presenter-only pipelines need the swapchain format and extent.
+    return false;
+  }
+
   NativeRenderingTarget target{};
   if (!ResolveRenderingTarget(command, VK_NULL_HANDLE, 0, 0, target, false)) {
+    return false;
+  }
+  return GetOrCreateDrawPipeline(command, parameters.primitive_type, target,
+                                 parameters.user_pointer_stride,
+                                 parameters.primitive_restart_enable, true) != VK_NULL_HANDLE;
+}
+
+uint64_t Gta4NativeGraphicsSystem::PipelinePreparationSignature(const NativeCommand& command,
+                                                               uint64_t policy) const {
+  if (!command.pipeline_state || !command.pipeline_state->vertex_shader_resource ||
+      !command.pipeline_state->vertex_declaration_resource) {
+    return 0;
+  }
+  PipelineDrawParameters parameters;
+  if (!DecodePipelineDrawParameters(command, parameters)) return 0;
+
+  const NativePipelineState& state = *command.pipeline_state;
+  uint64_t signature = 0x243F6A8885A308D3ull;
+  const auto mix = [&signature](uint64_t value) {
+    signature = (signature ^ value) * 0x9E3779B97F4A7C15ull;
+    signature ^= signature >> 29;
+  };
+  mix(native_pipeline_lookup_lifetime_.epoch());
+  mix(policy);
+  mix(state.vertex_shader_resource->hash);
+  mix(state.pixel_shader_resource ? state.pixel_shader_resource->hash : 0);
+  mix(reinterpret_cast<uintptr_t>(state.vertex_shader_resource));
+  mix(reinterpret_cast<uintptr_t>(state.pixel_shader_resource));
+  mix(state.vertex_declaration_resource->content_hash);
+  mix(command.pipeline_memo_signature ? command.pipeline_memo_signature
+      : HashNativeFixedFunctionState(NativePipelineMemoState(command.fixed_function_state)));
+  mix(parameters.primitive_type);
+  mix(parameters.user_pointer_stride);
+  mix(parameters.primitive_restart_enable);
+  mix(uint32_t(command.render_phase));
+  mix(command.temporal_composite_mode);
+  for (const auto& stream : state.vertex_streams) mix(stream.stride);
+
+  bool has_explicit_target = false;
+  const auto mix_target = [&](const SurfaceDescriptor& target) {
+    has_explicit_target |= target.handle != 0;
+    mix(target.handle != 0);
+    mix(target.flags);
+    mix(target.format);
+    mix(target.width);
+    mix(target.height);
+    mix(target.sample_type);
+    mix(target.packed_dimensions);
+  };
+  for (const auto& target : state.render_targets) mix_target(target);
+  mix_target(state.depth_stencil);
+  return has_explicit_target ? (signature ? signature : 1) : 0;
+}
+
+void Gta4NativeGraphicsSystem::PrepareFramePipelines() {
+  if (!pipelined_recording_ || !native_pipeline_compiler_ || current_frame_.empty() ||
+      !REXCVAR_GET(gta4_native_pipeline_prewarm) || !REXCVAR_GET(gta4_native_pipeline_lookahead)) {
     return;
   }
-  GetOrCreateDrawPipeline(command, primitive_type, target, user_pointer_stride,
-                          primitive_restart_enable, true);
+  // This runs on the recorder that owns surface and pipeline caches. The
+  // preparation path only polls ready jobs or enqueues work on the compiler.
+  const auto begin = std::chrono::steady_clock::now();
+  const auto deadline = begin + std::chrono::microseconds(500);
+  const uint64_t policy = (uint64_t(modern_shader_frame_.settings().key()) << 32) |
+      (uint64_t(shader_override_mode_) << 16) | (uint64_t(native_descriptor_backend_) << 8) |
+      (REXCVAR_GET(gta4_native_early_fragment_tests) ? 1u : 0u) |
+      (REXCVAR_GET(gta4_native_colorless_fragment) ? 2u : 0u) |
+      (REXCVAR_GET(gta4_native_empty_fragment) ? 4u : 0u);
+  const auto result = native_pipeline_lookahead_.PrepareFrame(
+      current_frame_.size(), [deadline] { return std::chrono::steady_clock::now() >= deadline; },
+      [this, policy](size_t index) { return PipelinePreparationSignature(current_frame_[index], policy); },
+      [this](size_t index) { return TryPrewarmDrawPipeline(current_frame_[index]); });
+
+  const auto end = std::chrono::steady_clock::now();
+  const auto elapsed_us = uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(end - begin).count());
+  ++pipeline_lookahead_frames_;
+  pipeline_lookahead_attempted_ += uint32_t(result.attempted);
+  pipeline_lookahead_ready_ += uint32_t(result.ready);
+  pipeline_lookahead_us_ += elapsed_us;
+  pipeline_lookahead_max_us_ = std::max(pipeline_lookahead_max_us_, elapsed_us);
+  if (next_pipeline_lookahead_report_ == std::chrono::steady_clock::time_point{}) {
+    next_pipeline_lookahead_report_ = end + std::chrono::seconds(10);
+  } else if (end >= next_pipeline_lookahead_report_) {
+    REXLOG_INFO("gta4-native: pipeline lookahead frames={} attempted={} ready={} avg_us={:.1f} max_us={}",
+                pipeline_lookahead_frames_, pipeline_lookahead_attempted_, pipeline_lookahead_ready_,
+                double(pipeline_lookahead_us_) / pipeline_lookahead_frames_, pipeline_lookahead_max_us_);
+    pipeline_lookahead_frames_ = pipeline_lookahead_attempted_ = pipeline_lookahead_ready_ = 0;
+    pipeline_lookahead_us_ = pipeline_lookahead_max_us_ = 0;
+    next_pipeline_lookahead_report_ = end + std::chrono::seconds(10);
+  }
 }
 
 VkPipeline Gta4NativeGraphicsSystem::GetOrCreateDrawPipeline(
@@ -29416,7 +29502,11 @@ bool Gta4NativeGraphicsSystem::ReadbackTextureToGuest(const TextureLockCommand& 
     VkResult submit_result;
     {
       auto queue = profile::CpuCall(profile::CpuOp::kQueueLock, [&] { return vulkan_device->AcquireQueue(vulkan_device->queue_family_native_offscreen(), 0); });
-      submit_result = profile::CpuCall(profile::CpuOp::kDriverSubmit, [&] { return dfn.vkQueueSubmit(queue.queue(), 1, &submit_info, readback.fence); });
+      submit_result = profile::CpuCall(profile::CpuOp::kDriverSubmit, [&] {
+        return ui::vulkan::WatchGpuCall("vkQueueSubmit (readback)", [&] {
+          return dfn.vkQueueSubmit(queue.queue(), 1, &submit_info, readback.fence);
+        });
+      });
     }
     if (submit_result != VK_SUCCESS) {
       destroy_readback_objects();
@@ -29753,6 +29843,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
   const profile::CpuScope profile_scope(profile::CpuOp::kRecordFrame);
 
   SCOPE_profile_cpu_i("gpu", "GTA4 Native RecordNativeFrame");
+  PrepareFramePipelines();
   BeginBulbFrame(submitted_frame);
   BeginFireFrame(command_buffer, submitted_frame);
   const auto fire_frame_reset = MakeScopeExit([this] { fire_frame_ = fire_images_ = fire_event_active_ = false; });
@@ -31274,6 +31365,13 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
         PhoneTraceConfig().readbacks));
   }
   const uint32_t debug_skip_gpu_range = REXCVAR_GET(gta4_native_debug_skip_gpu_range);
+  const VkDriverId driver_id = vulkan_provider->vulkan_device()->properties().driverID;
+  // Keep the workaround when the driver doesn't report its identity.
+  const bool skip_turnip_light = driver_id == VK_DRIVER_ID_MESA_TURNIP || driver_id == VkDriverId(0);
+  std::string skip_pixel_shaders = REXCVAR_GET(gta4_native_skip_pixel_shaders);
+  if (skip_pixel_shaders == "auto") {
+    skip_pixel_shaders = skip_turnip_light ? "2673E2AF" : "";
+  }
   const uint32_t water_reflection_interval = REXCVAR_GET(gta4_native_water_reflection_interval);
   bool skip_water_reflection =
       water_reflection_interval > 1 && submitted_frame % water_reflection_interval != 0;
@@ -33764,7 +33862,7 @@ bool Gta4NativeGraphicsSystem::RecordNativeFrame(
       // Prefixes are parsed once per distinct setting, not per draw.
       static std::string parsed_setting;
       static std::vector<std::pair<uint64_t, uint64_t>> skipped_pixel_shaders;  // value, mask
-      const std::string& setting = REXCVAR_GET(gta4_native_skip_pixel_shaders);
+      const std::string& setting = skip_pixel_shaders;
       if (setting != parsed_setting) {
         parsed_setting = setting;
         skipped_pixel_shaders.clear();
@@ -38024,7 +38122,11 @@ bool Gta4NativeGraphicsSystem::ClearGuestOutput(
                              submission, submitted_frame, active_frame_slot_,
                              NativeVulkanHandleIdentity(fence_acquisition.fence()));
           submit_result =
-              profile::CpuCall(profile::CpuOp::kDriverSubmit, [&] { return dfn.vkQueueSubmit(queue.queue(), 1, &submit_info, fence_acquisition.fence()); });
+              profile::CpuCall(profile::CpuOp::kDriverSubmit, [&] {
+                return ui::vulkan::WatchGpuCall("vkQueueSubmit (frame)", [&] {
+                  return dfn.vkQueueSubmit(queue.queue(), 1, &submit_info, fence_acquisition.fence());
+                });
+              });
           if (submit_result == VK_SUCCESS) {
             MarkFrameTimeline(submitted_frame, kTimelineQueueSubmit);
             vulkan_context.MarkImageAccessSubmitted();

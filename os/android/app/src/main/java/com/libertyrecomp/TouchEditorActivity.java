@@ -1025,7 +1025,8 @@ public final class TouchEditorActivity extends Activity {
         }
 
         private boolean isVisibleInEditor(JSONObject c) {
-            return !(swipeCamera && "camera".equals(c.optString("id")));
+            return !swipeCamera || !"camera".equals(c.optString("id"))
+                    || "taxi".equals(currentContext().optString("id"));
         }
 
         private boolean showsMinimapGuide() {

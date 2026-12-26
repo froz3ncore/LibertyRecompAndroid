@@ -90,7 +90,9 @@ using rex::input::X_INPUT_GAMEPAD_START;
 using rex::input::X_INPUT_GAMEPAD_X;
 using rex::input::X_INPUT_GAMEPAD_Y;
 
-enum class Screen : uint8_t { kHidden, kOnFoot, kDriving, kBike, kHelicopter, kPassenger, kPhone, kMenu, kCutscene };
+enum class Screen : uint8_t {
+  kHidden, kOnFoot, kDriving, kBike, kHelicopter, kPassenger, kPhone, kMenu, kCutscene, kTaxi
+};
 enum class Kind : uint8_t { kButton, kStick, kTrigger, kSteer, kReset };
 enum class Anchor : uint8_t { kLeft, kRight, kCenter };
 enum class Icon : uint8_t {
@@ -258,6 +260,15 @@ const std::vector<Spec>& Layout(Screen screen) {
     }
     return controls;
   }();
+  static const std::vector<Spec> taxi = {
+      {"pause", Kind::kButton, Anchor::kCenter, -150, 56, 32, Icon::kMenu, "PAUSE", X_INPUT_GAMEPAD_START, 0, kWhite},
+      {"move", Kind::kStick, Anchor::kLeft, 280, 550, 88, Icon::kNone, "DESTINATION", 0, 0, kWhite},
+      {"camera", Kind::kStick, Anchor::kRight, 440, 550, 82, Icon::kView, "LOOK", 1, 0, kWhite},
+      {"select", Kind::kButton, Anchor::kRight, 125, 590, 62, Icon::kCheck, "SELECT", X_INPUT_GAMEPAD_A, kGreen, kGreen},
+      {"back", Kind::kButton, Anchor::kRight, 290, 615, 48, Icon::kBack, "BACK", X_INPUT_GAMEPAD_B, kRed, kRed},
+      {"hurry", Kind::kButton, Anchor::kRight, 125, 460, 48, Icon::kGas, "HURRY", X_INPUT_GAMEPAD_X, 0, kWhite},
+      {"exit", Kind::kButton, Anchor::kRight, 125, 335, 48, Icon::kDoor, "EXIT TAXI", X_INPUT_GAMEPAD_Y, 0, kWhite},
+  };
   static const std::vector<Spec> phone = {
       {"pause", Kind::kButton, Anchor::kCenter, -150, 56, 32, Icon::kMenu, "PAUSE", X_INPUT_GAMEPAD_START, 0, kWhite},
       {"up", Kind::kButton, Anchor::kLeft, 270, 385, 52, Icon::kUp, "UP", X_INPUT_GAMEPAD_DPAD_UP, 0, kWhite},
@@ -297,6 +308,7 @@ const std::vector<Spec>& Layout(Screen screen) {
     case Screen::kBike: return bike;
     case Screen::kHelicopter: return helicopter;
     case Screen::kPassenger: return passenger;
+    case Screen::kTaxi: return taxi;
     case Screen::kPhone: return phone;
     case Screen::kMenu: return menu;
     case Screen::kCutscene: return cutscene;
@@ -311,6 +323,7 @@ const char* ScreenName(Screen screen) {
     case Screen::kBike: return "bike";
     case Screen::kHelicopter: return "helicopter";
     case Screen::kPassenger: return "passenger";
+    case Screen::kTaxi: return "taxi";
     case Screen::kPhone: return "phone";
     case Screen::kMenu: return "menu";
     case Screen::kCutscene: return "cutscene";
@@ -318,24 +331,37 @@ const char* ScreenName(Screen screen) {
   }
 }
 
+TouchActivityPhase TaxiPhase(const TouchContextSnapshot& context) {
+  const auto& activity = context.activity;
+  if (context.valid && context.playing && context.native_input_allowed && !context.loading &&
+      !context.cutscene && !context.frontend && !context.map && !context.phone_visible &&
+      context.base_mode == ContextTouchMode::kVehiclePassenger && activity.valid &&
+      activity.kind == TouchActivityKind::kTaxi &&
+      (activity.phase == TouchActivityPhase::kChoice || activity.phase == TouchActivityPhase::kTravel)) {
+    return activity.phase;
+  }
+  return TouchActivityPhase::kNone;
+}
+
 // Which screen the game is on right now.
-Screen CurrentScreen(bool forced_menu, bool pause_flag_verified, uint32_t* logged) {
-  const TouchContextSnapshot context = GetTouchContextSnapshot();
+Screen CurrentScreen(const TouchContextSnapshot& context, bool forced_menu,
+                     bool pause_flag_verified, uint32_t* logged) {
   const uint32_t pause_flag = g_pause_flag.load(std::memory_order_relaxed);
   const bool pause_menu = false;  // flag logged only: it does not track the pause menu reliably
   const uint32_t facts = uint32_t(pause_menu) << 9 | uint32_t(context.valid) | uint32_t(context.frontend) << 1 |
                          uint32_t(context.map) << 2 | uint32_t(context.loading) << 3 |
                          uint32_t(context.cutscene) << 4 | uint32_t(context.phone_visible) << 5 |
                          uint32_t(context.playing) << 6 | uint32_t(context.gameplay_allowed) << 7 |
-                         uint32_t(forced_menu) << 8 | uint32_t(context.base_mode) << 12;
+                         uint32_t(forced_menu) << 8 | uint32_t(context.base_mode) << 12 |
+                         uint32_t(TaxiPhase(context)) << 20;
   if (logged && *logged != facts && rex::diagnostics::IsEnabled(rex::diagnostics::Category::kGuestHooks)) {
     *logged = facts;
     REXLOG_WARN("liberty-touch: pause-flag={:08X} menu-screen={} valid={} frontend={} map={} "
-                "loading={} cutscene={} phone={} playing={} gameplay={} forced-menu={} mode={} verified={}",
+                "loading={} cutscene={} phone={} playing={} gameplay={} forced-menu={} mode={} taxi={} verified={}",
                 pause_flag, g_menu_screen.load(std::memory_order_relaxed), context.valid,
                 context.frontend, context.map, context.loading, context.cutscene,
                 context.phone_visible, context.playing, context.gameplay_allowed, forced_menu,
-                int(context.base_mode), pause_flag_verified);
+                int(context.base_mode), int(TaxiPhase(context)), pause_flag_verified);
   }
   if (forced_menu || pause_menu) return Screen::kMenu;
   // Menus first: while a menu is open the player facts are often not
@@ -344,6 +370,7 @@ Screen CurrentScreen(bool forced_menu, bool pause_flag_verified, uint32_t* logge
   // Boot, legal and loading screens: no controls until the game is running.
   if (!context.valid || context.loading) return Screen::kHidden;
   if (context.cutscene) return Screen::kCutscene;
+  if (TaxiPhase(context) != TouchActivityPhase::kNone) return Screen::kTaxi;
   if (context.phone_visible) return Screen::kPhone;
   switch (context.base_mode) {
     case ContextTouchMode::kVehicleAutomobile:
@@ -386,6 +413,8 @@ struct State {
   bool visible = false;
   bool editing = false;
   bool layout_loaded = false;
+  bool minigame_stick = false;
+  TouchActivityPhase taxi_phase = TouchActivityPhase::kNone;
   bool geometry_dirty=true, placed_editing=false, placed_swipe=false, swipe_active=false;
   float placed_width=0, placed_height=0, placed_scale=0, placed_camera_scale=0;
   std::array<float,4> placed_safe{};
@@ -420,6 +449,7 @@ struct State {
   // so tapping PAUSE also switches to the menu controls until RESUME.
   bool forced_menu = false;
   bool forced_saw_pause = false;  // gameplay stopped after the Pause tap (menu opened)
+  bool forced_saw_frontend = false;
   std::chrono::steady_clock::time_point gameplay_since{};
   // The pause flag is only trusted once it has been seen to rise (0 -> non-zero)
   // right after a Pause tap; until then a wrong flag cannot pin the menu.
@@ -573,10 +603,47 @@ ImU32 Alpha(ImU32 color, float alpha) {
   return (color & ~IM_COL32_A_MASK) | (uint32_t(a) << IM_COL32_A_SHIFT);
 }
 
-bool SwipeCamera() { return REXCVAR_GET(gta4_touch_camera)=="swipe"; }
+bool SwipeCamera(const State& s) {
+  return !s.minigame_stick && REXCVAR_GET(gta4_touch_camera) == "swipe";
+}
 bool CameraScreen(Screen screen) {
   return screen==Screen::kOnFoot || screen==Screen::kDriving || screen==Screen::kBike ||
       screen==Screen::kHelicopter || screen==Screen::kPassenger;
+}
+bool NeedsMinigameStick(const TouchContextSnapshot& context, Screen screen) {
+  if (screen == Screen::kTaxi) return true;
+  // Pool reads held XInput axes for cue-tip placement and the backswing. The
+  // swipe camera only publishes look deltas. Keep a stick available even when
+  // a minigame's script revision could not be identified.
+  return CameraScreen(screen) && context.playing && context.native_input_allowed &&
+      !context.frontend && !context.map && !context.loading && !context.cutscene &&
+      !context.phone_visible &&
+      (context.activity.valid ? context.activity.kind == TouchActivityKind::kPool
+                              : context.minigame_active);
+}
+void UpdateForcedMenu(State& s, const TouchContextSnapshot& context,
+                      std::chrono::steady_clock::time_point now) {
+  if (s.forced_menu) {
+    s.forced_saw_frontend |= context.frontend || context.map;
+    // The taxi script can keep ordinary gameplay disabled throughout the
+    // ride. Its live phase identifies the return from the pause menu.
+    const bool taxi_resumed = TaxiPhase(context) != TouchActivityPhase::kNone &&
+        (s.forced_saw_frontend || now >= s.start_pulse_until + std::chrono::milliseconds(250));
+    if (context.loading || context.cutscene || taxi_resumed) {
+      s.forced_menu = false;
+    } else if (!context.gameplay_allowed) {
+      s.forced_saw_pause = true;
+      s.gameplay_since = {};
+    } else if (s.forced_saw_pause) {
+      if (s.gameplay_since == std::chrono::steady_clock::time_point{}) s.gameplay_since = now;
+      if (now - s.gameplay_since > std::chrono::milliseconds(400)) s.forced_menu = false;
+    }
+  }
+  if (!s.forced_menu) {
+    s.forced_saw_pause = false;
+    s.forced_saw_frontend = false;
+    s.gameplay_since = {};
+  }
 }
 std::array<float,4> SafeArea(float w,float h) {
 #if defined(__ANDROID__)
@@ -597,8 +664,8 @@ std::array<float,4> SafeArea(float w,float h) {
 }
 void Place(State& s,float w,float h) {
   const auto safe=SafeArea(w,h);
-  const bool swipe=SwipeCamera();
-  const auto move_mode=REXCVAR_GET(gta4_touch_move_mode);
+  const bool swipe=SwipeCamera(s);
+  const std::string move_mode = s.screen == Screen::kTaxi ? "fixed" : REXCVAR_GET(gta4_touch_move_mode);
   const float unit=safe[3]/737.0f, k=Scale(),camera_scale=float(REXCVAR_GET(gta4_touch_camera_scale));
   if (!s.geometry_dirty && s.placed_width==w && s.placed_height==h && s.placed_scale==k && s.placed_camera_scale==camera_scale &&
       s.placed_editing==s.editing && s.placed_swipe==swipe && s.placed_safe==safe && s.placed_move_mode==move_mode) {
@@ -609,10 +676,15 @@ void Place(State& s,float w,float h) {
   s.placed_move_mode=move_mode;
   s.fingers.clear(); s.placed.clear();
   for (const Spec& spec : Layout(s.screen)) {
-    if (std::string_view(spec.id)=="switch") continue;
-    if (swipe && !s.editing && std::string_view(spec.id)=="camera") continue;
+    const std::string_view id = spec.id;
+    if (id == "switch") continue;
+    if (!s.editing && s.screen == Screen::kTaxi && id == "hurry" &&
+        s.taxi_phase != TouchActivityPhase::kTravel) continue;
+    const bool camera = id == "camera";
+    if (camera && swipe && !s.editing) continue;
     const std::string key=std::string(ScreenName(s.screen))+"/"+spec.id;
-    if(!s.editing&&s.hidden.contains(key))continue;
+    const bool essential_camera = camera && s.minigame_stick && s.screen != Screen::kTaxi;
+    if (!s.editing && !essential_camera && s.hidden.contains(key)) continue;
     ImVec2 offset(0, 0);
     if (auto it = s.offsets.find(key); it != s.offsets.end()) {
       offset = it->second;
@@ -907,7 +979,10 @@ void DrawControl(ImDrawList* d, ImFont* font, State& s, size_t i, float unit) {
   const Placed& c = s.placed[i];
   const Spec& spec = *c.spec;
   const float configured_alpha = c.opacity*Opacity()*(std::string_view(spec.id)=="camera"?float(REXCVAR_GET(gta4_touch_camera_opacity)):1.f);
-  const float alpha=s.editing?std::max(.65f,configured_alpha):configured_alpha;
+  const bool essential_stick = s.minigame_stick && s.screen != Screen::kTaxi &&
+      std::string_view(spec.id) == "camera";
+  const float alpha = s.editing ? std::max(.65f, configured_alpha)
+      : essential_stick ? std::max(.55f * Opacity(), configured_alpha) : configured_alpha;
   const bool held = i < s.held.size() && s.held[i];
   if(spec.icon==Icon::kAim&&s.aim_hold.locked()){
     const ImVec2 p(c.center.x+c.r*.52f,c.center.y-c.r*.62f);
@@ -965,8 +1040,10 @@ void DrawControl(ImDrawList* d, ImFont* font, State& s, size_t i, float unit) {
       DrawText(d,font,size,ImVec2(c.center.x,text_y),hint,alpha);text_y+=size*1.2f;}
   }
   if (spec.label && REXCVAR_GET(gta4_touch_labels)) {
+    const char* label = s.screen == Screen::kTaxi && s.taxi_phase == TouchActivityPhase::kTravel &&
+        std::string_view(spec.id) == "select" ? "SKIP TRIP" : spec.label;
     const float size = std::max(11.0f, std::min(c.r * 0.3f, 17.0f * unit * 1.2f));
-    DrawText(d, font, size, ImVec2(c.center.x, text_y), spec.label, alpha);
+    DrawText(d, font, size, ImVec2(c.center.x, text_y), label, alpha);
   }
   if (s.editing && spec.kind != Kind::kReset) {
     const auto key=std::string(ScreenName(s.screen))+"/"+spec.id;
@@ -1003,7 +1080,9 @@ TouchLookDelta ConsumeTouchLook() noexcept {
 }
 void RequestLibertyLayoutEditor(int context) noexcept {
   editor_close_request.store(false,std::memory_order_release);
-  editor_request.store(context<0?8:std::clamp(context,0,7),std::memory_order_release);
+  editor_request.store(context < 0 ? kLibertyTouchEditorContextCount
+                                   : std::clamp(context, 0, kLibertyTouchEditorContextCount - 1),
+                       std::memory_order_release);
 }
 void RequestLibertyLayoutEditorClose() noexcept {editor_close_request.store(true,std::memory_order_release);}
 void ReloadLibertyTouchLayout() noexcept {
@@ -1042,10 +1121,16 @@ bool UpdateAndDrawLibertyTouchOverlay(ImDrawList* draw, ImFont* font, float font
   const int edit=editor_request.exchange(-1,std::memory_order_acq_rel);
 
   constexpr Screen editor_screens[]={Screen::kOnFoot,Screen::kDriving,Screen::kBike,
-      Screen::kHelicopter,Screen::kPassenger,Screen::kPhone,Screen::kMenu,Screen::kCutscene};
+      Screen::kHelicopter,Screen::kPassenger,Screen::kPhone,Screen::kMenu,Screen::kCutscene,Screen::kTaxi};
+  static_assert(std::size(editor_screens) == kLibertyTouchEditorContextCount);
   if(edit>=0){
     s.editing=true;s.editor_screen=edit;
-    if(edit==8){const Screen current=CurrentScreen(false,s.pause_flag_verified,&s.logged_context);s.editor_screen=0;for(int i=0;i<8;++i)if(editor_screens[i]==current)s.editor_screen=i;}
+    if (edit == kLibertyTouchEditorContextCount) {
+      const auto current = CurrentScreen(GetTouchContextSnapshot(), false, s.pause_flag_verified,
+                                         &s.logged_context);
+      const auto index = std::find(std::begin(editor_screens), std::end(editor_screens), current);
+      s.editor_screen = index == std::end(editor_screens) ? 0 : int(index - editor_screens);
+    }
     s.geometry_dirty=true;s.selected=-1;s.forced_menu=!GetTouchContextSnapshot().gameplay_allowed;
     s.save_error.clear();s.start_pulse_until=s.skip_pulse_until={};
   }
@@ -1066,7 +1151,7 @@ bool UpdateAndDrawLibertyTouchOverlay(ImDrawList* draw, ImFont* font, float font
     ImGui::PushStyleColor(ImGuiCol_SliderGrab,ImVec4(.78f,.66f,.45f,1));ImGui::PushStyleColor(ImGuiCol_SliderGrabActive,ImVec4(.87f,.76f,.54f,1));
     ImGui::PushStyleColor(ImGuiCol_CheckMark,ImVec4(.87f,.76f,.54f,1));ImGui::PushStyleColor(ImGuiCol_Text,ImVec4(.957f,.945f,.91f,1));ImGui::PushStyleColor(ImGuiCol_TextDisabled,ImVec4(.67f,.66f,.65f,1));
     ImGui::Begin("Mobile layout editor",nullptr,ImGuiWindowFlags_AlwaysAutoResize);
-    if(ImGui::Combo("Context",&s.editor_screen,"On foot\0Car / boat\0Bike\0Helicopter\0Passenger\0Phone\0Menus / map\0Cutscene\0")) {
+    if(ImGui::Combo("Context",&s.editor_screen,"On foot\0Car / boat\0Bike\0Helicopter\0Passenger\0Phone\0Menus / map\0Cutscene\0Taxi\0")) {
       s.geometry_dirty=true;s.selected=-1;
     }
     ImGui::TextWrapped("Drag a control to move it. Select one to change its size or visibility. Red outlines are hidden in play.");
@@ -1097,49 +1182,33 @@ bool UpdateAndDrawLibertyTouchOverlay(ImDrawList* draw, ImFont* font, float font
     toolbar_min=ImGui::GetWindowPos();const auto extent=ImGui::GetWindowSize();
     toolbar_max={toolbar_min.x+extent.x,toolbar_min.y+extent.y};ImGui::End();ImGui::PopStyleColor(17);ImGui::PopStyleVar(5);
   }
-  // Leave the forced menu when the game is clearly back in play: a cutscene,
-  // loading, or the title reporting the menu closed after it had reported it open.
-  {
-    const TouchContextSnapshot context = GetTouchContextSnapshot();
-    if (s.forced_menu && (context.loading || context.cutscene)) s.forced_menu = false;
-    // The pause menu stops gameplay (gameplay_allowed false). Once that has been
-    // seen after the Pause tap, the menu has opened; when gameplay stays allowed
-    // again for 0.4 s the player is back in the game, however the menu was
-    // closed (Back, Resume, ...).
-    const auto now_tick = std::chrono::steady_clock::now();
-    if (s.forced_menu) {
-      if (!context.gameplay_allowed) {
-        s.forced_saw_pause = true;
-        s.gameplay_since = {};
-      } else if (s.forced_saw_pause) {
-        if (s.gameplay_since.time_since_epoch().count() == 0) s.gameplay_since = now_tick;
-        if (now_tick - s.gameplay_since > std::chrono::milliseconds(400)) s.forced_menu = false;
-      }
-    }
-    if (!s.forced_menu) {
-      s.forced_saw_pause = false;
-      s.gameplay_since = {};
-    }
-  }
+  const auto context = GetTouchContextSnapshot();
+  const auto transition_now = std::chrono::steady_clock::now();
+  UpdateForcedMenu(s, context, transition_now);
   Screen screen = rex::input::TouchControlsVisible() && std::isfinite(width) && std::isfinite(height) && width > 0 && height > 0
-                            ? (s.editing?editor_screens[s.editor_screen]:CurrentScreen(s.forced_menu, s.pause_flag_verified, &s.logged_context))
+                            ? (s.editing?editor_screens[s.editor_screen]:CurrentScreen(context, s.forced_menu, s.pause_flag_verified, &s.logged_context))
                             : Screen::kHidden;
-  // Delay only gameplay-to-gameplay transitions. Menus/loading always take effect immediately.
+  // Also bypass the gameplay delay when boarding or leaving a script-owned taxi.
   static TouchContextTransition<Screen> transition;
-  const auto transition_now=std::chrono::steady_clock::now();
   const auto gameplay_screen=[](Screen value){return value==Screen::kOnFoot||value==Screen::kDriving||value==Screen::kBike||value==Screen::kHelicopter||value==Screen::kPassenger||value==Screen::kPhone;};
   screen=transition.Update(screen,s.screen,
       std::chrono::duration_cast<std::chrono::milliseconds>(transition_now.time_since_epoch()).count(),
       REXCVAR_GET(gta4_touch_context_delay_ms),!s.editing&&gameplay_screen(screen)&&gameplay_screen(s.screen));
+  const bool minigame_stick = !s.editing && NeedsMinigameStick(context, screen);
+  const auto taxi_phase = screen == Screen::kTaxi
+      ? (s.editing ? TouchActivityPhase::kTravel : TaxiPhase(context)) : TouchActivityPhase::kNone;
   // The host menu may reveal the game's pause screen behind it. Keep the
   // gameplay layout that was active when the player opened our menu.
   if(screen!=Screen::kHidden&&(s.editing||!TouchHostMenuOpen()))s.last_editor_context=int(screen)-1;
-  if (screen != s.screen) {
+  if (screen != s.screen || minigame_stick != s.minigame_stick || taxi_phase != s.taxi_phase) {
     s.aim_hold.Reset();
     s.screen = screen;
+    s.minigame_stick = minigame_stick;
+    s.taxi_phase = taxi_phase;
     s.geometry_dirty=true;
     for (const auto& [key,finger] : s.fingers) s.blocked_fingers.insert(key);
     s.fingers.clear();
+    s.pause_was_held = false;
     if (screen!=Screen::kCutscene) s.skip_pulse_until={};
     s.skip_was_held=false;
     s.stick = {ImVec2(0, 0), ImVec2(0, 0)};
@@ -1206,7 +1275,7 @@ bool UpdateAndDrawLibertyTouchOverlay(ImDrawList* draw, ImFont* font, float font
         const auto axis=s.placed[finger.control].spec->button;
         if(stick_taken[axis])finger.control=-2;else stick_taken[axis]=true;
       }
-      if (finger.control<0 && !s.editing && SwipeCamera() && CameraScreen(s.screen) && !have_camera_owner &&
+      if (finger.control<0 && !s.editing && SwipeCamera(s) && CameraScreen(s.screen) && !have_camera_owner &&
           position.x>=s.placed_safe[0]+s.placed_safe[2]*0.5f && position.x<=s.placed_safe[0]+s.placed_safe[2] &&
           position.y>=s.placed_safe[1] && position.y<=s.placed_safe[1]+s.placed_safe[3]) {
         finger.camera=true; camera_owner=key; have_camera_owner=true;
@@ -1269,7 +1338,6 @@ bool UpdateAndDrawLibertyTouchOverlay(ImDrawList* draw, ImFont* font, float font
     if (!stick_owned[i]) s.stick[i] = ImVec2(0, 0);
   if(!s.swipe_active)PublishTouchLook(0,0,false);
   {
-    const auto context=GetTouchContextSnapshot();
     const auto now=uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     bool down=false,has_aim=false;
     for(size_t i=0;i<s.placed.size();++i)if(s.placed[i].spec->icon==Icon::kAim){has_aim=true;down|=s.held[i];}

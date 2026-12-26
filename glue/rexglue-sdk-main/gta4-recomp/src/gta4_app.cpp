@@ -87,6 +87,10 @@ REXCVAR_DEFINE_STRING(gta4_episode_startup_prompt, "retail", "GTA IV/Episodes",
     // without failing. Both aliases now preserve the retail one-time prompt.
     .allowed({"retail", "new_only", "always", "off"})
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_STRING(gta4_start_episode, "auto", "GTA IV/Episodes",
+                      "Start directly in an installed episode: auto, tlad, or tbogt")
+    .allowed({"auto", "tlad", "tbogt"})
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(install, false, "GTA IV/Installation", "Run the full game installation wizard")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);

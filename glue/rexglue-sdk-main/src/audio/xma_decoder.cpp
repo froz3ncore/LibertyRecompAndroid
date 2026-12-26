@@ -10,10 +10,7 @@
  */
 
 #if defined(__ANDROID__)
-#include <sys/resource.h>
-#include <android/log.h>
-#include <cerrno>
-#include <unistd.h>
+#include "android_audio_thread.h"
 #endif
 #include <bit>
 
@@ -149,14 +146,7 @@ X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
 
 void XmaDecoder::WorkerThreadMain() {
 #if defined(__ANDROID__)
-  // Same reason as the macOS QoS above: render threads saturate the big
-  // cores, and an equal-priority audio producer underruns (crackling).
-  // -16 is Android's ANDROID_PRIORITY_AUDIO, which apps may request.
-  {
-    const int result = setpriority(PRIO_PROCESS, gettid(), -16);
-    __android_log_print(ANDROID_LOG_WARN, "LibertyRecomp", "audio-priority %s tid=%d result=%d errno=%d",
-                        "xma_decoder.cpp", int(gettid()), result, result ? errno : 0);
-  }
+  ConfigureAndroidAudioThread("xma_decoder.cpp");
 #endif
   while (worker_running_) {
     // Process only contexts made ready by a kick instead of scanning all 320

@@ -14,6 +14,8 @@ struct X_INPUT_GAMEPAD;
 
 namespace gta4::input {
 
+inline constexpr int kLibertyTouchEditorContextCount = 9;
+
 struct ContextTouchIcon;
 // Loads touch-icons/<name>.png (the context overlay's icon cache).
 using LibertyIconResolver = bool (*)(void* context, std::string_view id, ContextTouchIcon* icon);

@@ -11,6 +11,10 @@
 #include "gta4_init.h"
 #include "gta4_gpu_pass_context.h"
 
+#ifdef __ANDROID__
+#include "android/android_game_progress.h"
+#endif
+
 namespace {
 
 constexpr uint32_t kLoadingActiveGlobal = 0x831D5335;
@@ -202,6 +206,9 @@ std::array<char,80> HandoffGuestName(uint8_t* base,uint32_t address) {
 }
 }
 extern "C" void sub_82526268(PPCContext& ctx,uint8_t* base) {
+#ifdef __ANDROID__
+  gta4::android_progress::Scope progress(gta4::android_progress::Stage::kPrepare);
+#endif
   if(!rex::audio::handoff::Enabled()){__imp__sub_82526268(ctx,base);return;}
   const auto caller=uint32_t(ctx.lr),object=ctx.r3.u32,nameptr=ctx.r4.u32,arg=ctx.r5.u32;
   const auto name=HandoffGuestName(base,nameptr);
@@ -211,10 +218,16 @@ extern "C" void sub_82526268(PPCContext& ctx,uint8_t* base) {
   rex::audio::handoff::Record("cutscene",0x82526268,{caller,object,nameptr,arg,1,ctx.r3.u32},name.data());
 }
 extern "C" void sub_82526578(PPCContext& ctx,uint8_t* base) {
+#ifdef __ANDROID__
+  gta4::android_progress::Scope progress(gta4::android_progress::Stage::kBlockingPrepare);
+#endif
   rex::audio::handoff::Span span("cutscene-blocking-prepare",0x82526578,ctx.lr,ctx.r4.u32);
   __imp__sub_82526578(ctx,base);
 }
 extern "C" void sub_82526058(PPCContext& ctx,uint8_t* base) {
+#ifdef __ANDROID__
+  gta4::android_progress::Scope progress(gta4::android_progress::Stage::kStop);
+#endif
   rex::audio::handoff::Span span("cutscene-stop",0x82526058,ctx.r3.u32,ctx.r4.u32);
   __imp__sub_82526058(ctx,base);
 }

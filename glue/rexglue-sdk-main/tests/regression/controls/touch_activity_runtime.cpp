@@ -172,6 +172,44 @@ void OriginalProgramHeaders() {
   ResetTouchActivityPrograms();
   std::cout << "PASS all episode activity profiles use the original loader header; flags cannot masquerade as the local count\n";
 }
+void TaxiRideFacts() {
+  for (uint32_t episode = 0; episode < 3; ++episode) {
+    ResetTouchActivityPrograms();
+    const auto index = Profile(K::kTaxi, episode);
+    Memory memory;
+    auto context = Admitted();
+    context.minigame_active = false;
+    context.gameplay_allowed = true;
+    context.base_mode = ContextTouchMode::kOnFoot;
+    Prepare(memory, index, {1});
+    assert(!ReadTouchActivityFacts(memory.View(), context).valid);
+    context.base_mode = ContextTouchMode::kVehiclePassenger;
+    const auto choice = ReadTouchActivityFacts(memory.View(), context);
+    assert(choice.valid && choice.kind == K::kTaxi && choice.phase == P::kChoice);
+    assert(TouchActivityQueryMatches(memory.View(), choice));
+    Prepare(memory, index, {2});
+    const auto travel = ReadTouchActivityFacts(memory.View(), context);
+    assert(travel.valid && travel.phase == P::kTravel);
+    assert(!TouchActivityQueryMatches(memory.View(), choice));
+    context.frontend = true;
+    assert(!ReadTouchActivityFacts(memory.View(), context).valid);
+    context.frontend = false;
+    context.gameplay_allowed = false;
+    assert(ReadTouchActivityFacts(memory.View(), context).phase == P::kTravel);
+    Prepare(memory, index, {0});
+    assert(!ReadTouchActivityFacts(memory.View(), context).valid);
+  }
+  ResetTouchActivityPrograms();
+  Memory memory;
+  Prepare(memory, Profile(K::kBowling), {4, 3});
+  auto passenger = Admitted();
+  passenger.minigame_active = false;
+  passenger.gameplay_allowed = true;
+  passenger.base_mode = ContextTouchMode::kVehiclePassenger;
+  assert(!ReadTouchActivityFacts(memory.View(), passenger).valid);
+  ResetTouchActivityPrograms();
+  std::cout << "PASS all three taxi profiles switch from destination to travel with or without gameplay control\n";
+}
 void Gestures() {
   TouchActivityGestureState g;
   g.Begin(G::kStrokeRight,0,0,0,0,kRadius,kBeginNs);
@@ -286,4 +324,4 @@ void Layouts() {
   std::cout << "PASS activity phase layouts keep separate in-bounds buttons, original controls, Leave and Pause across sizes, scales and handedness\n";
 }
 }
-int main() { OriginalProgramHeaders(); ProfilesAndMemory(); Gestures(); Layouts(); }
+int main() { OriginalProgramHeaders(); ProfilesAndMemory(); TaxiRideFacts(); Gestures(); Layouts(); }

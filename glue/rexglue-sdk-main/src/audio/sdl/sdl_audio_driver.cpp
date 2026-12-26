@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <string>
@@ -25,7 +26,17 @@
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
 
+namespace {
+
+constexpr uint32_t kDefaultCreditBatch = 4;
+
+}  // namespace
+
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_UINT32(audio_sdl_credit_batch, kDefaultCreditBatch, "Audio",
+                      "Return guest mixer credits during SDL conversion in groups of 1 to 4 "
+                      "blocks (0 returns the entire converted batch)")
+    .range(0, 4);
 REXCVAR_DEFINE_BOOL(audio_low_latency, false, "Audio",
                     "Android: open AAudio in low-latency (MMAP) mode. Its buffer is a couple of "
                     "2 ms bursts, so any scheduling hiccup becomes a gap; the normal mode buffers "
@@ -35,6 +46,15 @@ REXCVAR_DEFINE_BOOL(audio_low_latency, false, "Audio",
 namespace rex::audio::sdl {
 
 namespace {
+
+std::atomic<uint32_t> g_credit_batch{kDefaultCreditBatch};
+const bool kCreditBatchCallbackRegistered = [] {
+  rex::cvar::RegisterChangeCallback("audio_sdl_credit_batch",
+                                    [](std::string_view, std::string_view) {
+    g_credit_batch.store(REXCVAR_GET(audio_sdl_credit_batch), std::memory_order_relaxed);
+  });
+  return true;
+}();
 
 struct SDLSubsystemResult {
   bool success = false;
@@ -165,15 +185,25 @@ bool SDLAudioDriver::Initialize() {
 
   REXAPU_INFO(
       "Opened playback stream with {} input channels; device is {} Hz, {} channels, "
-      "format {}, sample_frames {}",
+      "format {}, sample_frames {}, backend {}",
       desired_spec.channels, obtained_spec.freq, obtained_spec.channels,
-      uint32_t(obtained_spec.format), obtained_sample_frames);
+      uint32_t(obtained_spec.format), obtained_sample_frames, SDL_GetCurrentAudioDriver());
+
+#if REX_PLATFORM_ANDROID
+  aaudio_diagnostics_ = static_cast<RexSdlAAudioDiagnostics*>(SDL_GetPointerProperty(
+      SDL_GetGlobalProperties(), REX_SDL_AAUDIO_DIAGNOSTICS_PROPERTY, nullptr));
+  if (aaudio_diagnostics_) {
+    last_output_underruns_ = SDL_GetAtomicU32(&aaudio_diagnostics_->underruns);
+    last_output_missed_frames_ = SDL_GetAtomicU32(&aaudio_diagnostics_->missed_frames);
+  }
+#endif
 
   callback_scratch_.resize(static_cast<size_t>(kMaxBatchBlocks) * channel_samples_ *
                            std::max<uint8_t>(sdl_device_channels_, 1));
   last_samples_.fill(0.0f);
   underrun_active_ = false;
   rebuffer_policy_.Reset();
+  next_report_ = std::chrono::steady_clock::now() + std::chrono::seconds(10);
   has_first_submit_ = false;
   // Wait for a small guest prebuffer before starting playback so large OS audio
   // bursts (e.g. Android Legacy AudioTrack 80 ms callbacks) do not drain an empty
@@ -220,23 +250,22 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
     }
   }
 
-  static uint32_t sdl_submit_count = 0;
-  if (sdl_submit_count < 10) {
-    REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
-                 frames_queued_.size() + 1);
-    sdl_submit_count++;
-  }
-
   bool start_now = false;
   {
     std::unique_lock<std::mutex> guard(frames_mutex_);
-    if (guest_is_zero && stream_started_) {
-      ++guest_zero_frames_;
+    const auto now = std::chrono::steady_clock::now();
+    if (stream_started_) {
+      if (guest_is_zero) ++guest_zero_frames_;
+      if (last_submit_ != std::chrono::steady_clock::time_point{}) {
+        max_producer_gap_ = std::max(
+            max_producer_gap_, std::chrono::duration_cast<std::chrono::microseconds>(now - last_submit_));
+        ++producer_gap_samples_;
+      }
+      last_submit_ = now;
     }
     frames_queued_.push(output_frame);
     PROFILE_BUFFER_QUEUE_DEPTH(static_cast<int64_t>(frames_queued_.size()));
     if (!stream_started_ && sdl_stream_) {
-      const auto now = std::chrono::steady_clock::now();
       if (!has_first_submit_) {
         has_first_submit_ = true;
         first_submit_time_ = now;
@@ -308,6 +337,7 @@ void SDLAudioDriver::FlushQueuedFrames() {
   last_samples_.fill(0.0f);
   underrun_active_ = false;
   rebuffer_policy_.Reset();
+  last_submit_ = {};
 }
 
 void SDLAudioDriver::Shutdown() {
@@ -351,15 +381,67 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
     return;
   }
 
-  // Gaps (no guest frame ready, silence played) counted and logged every
-  // 10 s with the queue depth, so stutter reports can tell a starved guest
-  // producer from an output-side problem.
-  static uint32_t silent_fills = 0;
-  static uint32_t filled = 0;
-  static auto next_report = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-
   const bool muted = REXCVAR_GET(audio_mute);
   const bool adaptive_rebuffer = REXCVAR_GET(audio_adaptive_rebuffer);
+  const uint32_t credit_batch = g_credit_batch.load(std::memory_order_relaxed);
+  const auto now = std::chrono::steady_clock::now();
+  if (now >= driver->next_report_) {
+    uint32_t guest_zero;
+    uint32_t producer_gap_samples;
+    std::chrono::microseconds max_producer_gap;
+    size_t queued;
+    {
+      std::lock_guard lock(driver->frames_mutex_);
+      guest_zero = driver->guest_zero_frames_;
+      driver->guest_zero_frames_ = 0;
+      producer_gap_samples = driver->producer_gap_samples_;
+      max_producer_gap = driver->max_producer_gap_;
+      driver->producer_gap_samples_ = 0;
+      driver->max_producer_gap_ = {};
+      queued = driver->frames_queued_.size();
+    }
+    // A backend without a readable device-ring counter reports -1 instead of
+    // an apparent clean window. Unsigned subtraction handles total wraparound.
+    int64_t output_underruns = -1;
+    int64_t output_missed_frames = -1;
+    if (auto* diagnostics = driver->aaudio_diagnostics_) {
+      const uint32_t underruns = SDL_GetAtomicU32(&diagnostics->underruns);
+      const uint32_t missed_frames = SDL_GetAtomicU32(&diagnostics->missed_frames);
+      output_underruns = uint32_t(underruns - driver->last_output_underruns_);
+      output_missed_frames = uint32_t(missed_frames - driver->last_output_missed_frames_);
+      driver->last_output_underruns_ = underruns;
+      driver->last_output_missed_frames_ = missed_frames;
+    }
+    const bool had_gap = driver->empty_blocks_ || driver->refill_blocks_ ||
+                         driver->submit_errors_ || output_underruns > 0 || output_missed_frames > 0;
+    if (had_gap || driver->played_blocks_) {
+      const auto window_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              now - (driver->next_report_ - std::chrono::seconds(10))).count();
+      constexpr auto format =
+          "audio: stats filled={} empty_queue={} refill_wait={} guest_zero={} queued={} "
+          "recovery_blocks={} producer_gap_samples={} max_producer_gap_ms={:.2f} "
+          "output_underruns={} output_missed_frames={} submit_errors={} window_ms={} "
+          "credit_batch={} credit_release_max={}";
+      const auto recovery_blocks = driver->rebuffer_policy_.target_blocks();
+      const double max_gap_ms = max_producer_gap.count() / 1000.0;
+      if (had_gap) {
+        REXAPU_WARN(format, driver->played_blocks_, driver->empty_blocks_, driver->refill_blocks_,
+                    guest_zero, queued, recovery_blocks, producer_gap_samples, max_gap_ms,
+                    output_underruns, output_missed_frames, driver->submit_errors_, window_ms,
+                    credit_batch, driver->credit_release_max_);
+      } else {
+        REXAPU_INFO(format, driver->played_blocks_, driver->empty_blocks_, driver->refill_blocks_,
+                    guest_zero, queued, recovery_blocks, producer_gap_samples, max_gap_ms,
+                    output_underruns, output_missed_frames, driver->submit_errors_, window_ms,
+                    credit_batch, driver->credit_release_max_);
+      }
+    }
+    driver->submit_errors_ = 0;
+    driver->empty_blocks_ = driver->refill_blocks_ = driver->played_blocks_ = 0;
+    driver->credit_release_max_ = 0;
+    driver->next_report_ = now + std::chrono::seconds(10);
+  }
   while (additional_amount > 0) {
     const uint32_t needed_blocks =
         static_cast<uint32_t>((additional_amount + block_bytes - 1) / block_bytes);
@@ -367,62 +449,32 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
 
     std::array<float*, kMaxBatchBlocks> popped{};
     uint32_t popped_count = 0;
-    size_t remaining_queued = 0;
+    uint32_t refill_silence = 0;
     {
-      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-      if (const auto now = std::chrono::steady_clock::now(); now >= next_report) {
-        const uint32_t guest_zero = driver->guest_zero_frames_;
-        driver->guest_zero_frames_ = 0;
-        if (silent_fills) {
-          if (adaptive_rebuffer) {
-            REXAPU_WARN(
-                "audio: {} of {} blocks were silence (no guest frame ready), {} queued "
-                "(rebuffer_target={} underruns={})",
-                silent_fills, silent_fills + filled, driver->frames_queued_.size(),
-                driver->rebuffer_policy_.target_blocks(),
-                driver->rebuffer_policy_.underrun_events());
-          } else {
-            REXAPU_WARN("audio: {} of {} blocks were silence (no guest frame ready), {} queued",
-                        silent_fills, silent_fills + filled, driver->frames_queued_.size());
-          }
-        } else if (filled) {
-          REXAPU_INFO("audio: 10s stats filled={} silent=0 guest_zero={} queued={}",
-                      filled, guest_zero, driver->frames_queued_.size());
-        }
-        silent_fills = filled = 0;
-        next_report = now + std::chrono::seconds(10);
-      }
+      std::lock_guard lock(driver->frames_mutex_);
       const uint32_t queued_before = static_cast<uint32_t>(driver->frames_queued_.size());
-      bool hold_for_rebuffer = false;
       if (adaptive_rebuffer && queued_before > 0) {
-        hold_for_rebuffer = driver->rebuffer_policy_.ShouldHoldForRebuffer(queued_before);
+        refill_silence = driver->rebuffer_policy_.RecoverySilenceBlocks(queued_before, batch_target);
       }
-      if (!hold_for_rebuffer) {
+      if (!refill_silence) {
         while (popped_count < batch_target && !driver->frames_queued_.empty()) {
           popped[popped_count++] = driver->frames_queued_.front();
           driver->frames_queued_.pop();
         }
       }
       if (adaptive_rebuffer) {
-        if (popped_count == 0 && !hold_for_rebuffer) {
-          driver->rebuffer_policy_.OnUnderrun();
+        if (popped_count == 0 && !refill_silence) {
+          driver->rebuffer_policy_.OnUnderrun(batch_target);
         } else if (popped_count > 0) {
           driver->rebuffer_policy_.OnPlaybackBlocks(popped_count);
         }
       } else if (driver->rebuffer_policy_.rebuffering()) {
         driver->rebuffer_policy_.Reset();
       }
-      remaining_queued = driver->frames_queued_.size();
     }
 
     if (popped_count == 0) {
-      static uint32_t sdl_callback_count = 0;
-      const uint32_t silence_blocks = std::min<uint32_t>(needed_blocks, kMaxBatchBlocks);
-      silent_fills += silence_blocks;
-      if (sdl_callback_count < 10) {
-        REXAPU_DEBUG("SDLCallback: no frames queued (silence)");
-        sdl_callback_count++;
-      }
+      const uint32_t silence_blocks = refill_silence ? refill_silence : batch_target;
       const size_t total_samples = static_cast<size_t>(silence_blocks) * block_samples;
       float* out = driver->callback_scratch_.data();
       std::memset(out, 0, total_samples * sizeof(float));
@@ -439,17 +491,34 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       const int out_bytes = static_cast<int>(silence_blocks) * block_bytes;
       if (!SDL_PutAudioStreamData(stream, out, out_bytes)) {
+        ++driver->submit_errors_;
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
       }
       additional_amount -= out_bytes;
-      (void)remaining_queued;
+      if (refill_silence) {
+        driver->refill_blocks_ += silence_blocks;
+      } else {
+        driver->empty_blocks_ += silence_blocks;
+      }
       continue;
     }
 
-    filled += popped_count;
     float* out = driver->callback_scratch_.data();
     const int out_bytes = static_cast<int>(popped_count) * block_bytes;
+    uint32_t recycled = 0;
+    const auto recycle_through = [&](uint32_t end) {
+      const uint32_t credits = end - recycled;
+      {
+        std::lock_guard lock(driver->frames_mutex_);
+        for (; recycled < end; ++recycled) {
+          driver->frames_unused_.push(popped[recycled]);
+        }
+      }
+      const bool released = driver->semaphore_->Release(static_cast<int>(credits), nullptr);
+      assert_true(released);
+      driver->credit_release_max_ = std::max(driver->credit_release_max_, credits);
+    };
     if (muted) {
       std::memset(out, 0, static_cast<size_t>(popped_count) * block_samples * sizeof(float));
       driver->last_samples_.fill(0.0f);
@@ -466,6 +535,12 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
           default:
             assert_unhandled_case(driver->sdl_device_channels_);
             break;
+        }
+        // The converted samples now live in scratch, so the guest can reuse
+        // their input buffers while SDL still receives the full output batch.
+        const uint32_t converted = i + 1;
+        if (credit_batch && converted < popped_count && converted - recycled == credit_batch) {
+          recycle_through(converted);
         }
       }
       if (driver->underrun_active_) {
@@ -486,20 +561,14 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
     }
 
-    const bool put_ok = SDL_PutAudioStreamData(stream, out, out_bytes);
-    {
-      std::unique_lock<std::mutex> guard(driver->frames_mutex_);
-      for (uint32_t i = 0; i < popped_count; ++i) {
-        driver->frames_unused_.push(popped[i]);
-      }
-    }
-    const bool rel_ok = driver->semaphore_->Release(static_cast<int>(popped_count), nullptr);
-    assert_true(rel_ok);
+    recycle_through(popped_count);
 
-    if (!put_ok) {
+    if (!SDL_PutAudioStreamData(stream, out, out_bytes)) {
+      ++driver->submit_errors_;
       REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());
       break;
     }
+    driver->played_blocks_ += popped_count;
     additional_amount -= out_bytes;
   }
 }

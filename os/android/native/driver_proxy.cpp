@@ -193,6 +193,69 @@ bool ProbeSystemIdentity(std::string& identity) {
   return found;
 }
 
+// Expose the renderer's capability checks in last_launch.txt. Unknown query
+// results are -1 so they can be distinguished from a missing feature.
+std::string CapabilityJson(VkInstance instance, VkPhysicalDevice device, uint32_t requested_api,
+                           uint32_t device_api) {
+  const auto features = Get<PFN_vkGetPhysicalDeviceFeatures>(instance, "vkGetPhysicalDeviceFeatures");
+  const auto features2 = Get<PFN_vkGetPhysicalDeviceFeatures2>(instance, "vkGetPhysicalDeviceFeatures2");
+  const auto enumerate_extensions = Get<PFN_vkEnumerateDeviceExtensionProperties>(
+      instance, "vkEnumerateDeviceExtensionProperties");
+
+  VkPhysicalDeviceFeatures base{};
+  if (features) features(device, &base);
+  const auto base_flag = [&](VkBool32 value) { return features ? int(value != VK_FALSE) : -1; };
+
+  int runtime_array = -1, partially_bound = -1, device_address = -1, dynamic_rendering = -1;
+  if (features2 && enumerate_extensions && requested_api >= VK_API_VERSION_1_1 &&
+      device_api >= VK_API_VERSION_1_1) {
+    uint32_t count = 0;
+    if (enumerate_extensions(device, nullptr, &count, nullptr) == VK_SUCCESS && count <= 4096) {
+      std::vector<VkExtensionProperties> extensions(count);
+      if (enumerate_extensions(device, nullptr, &count, extensions.data()) == VK_SUCCESS) {
+        extensions.resize(count);
+        const auto has_extension = [&](const char* name) {
+          return std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) {
+            return std::strcmp(extension.extensionName, name) == 0;
+          });
+        };
+        const bool core_12 = device_api >= VK_API_VERSION_1_2;
+        const bool has_indexing = core_12 || has_extension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+        const bool has_address = core_12 || has_extension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+        const bool has_dynamic_rendering = device_api >= VK_API_VERSION_1_3 ||
+            (has_extension(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) &&
+             (core_12 || (has_extension(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME) &&
+                         has_extension(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME))));
+        VkPhysicalDeviceFeatures2 extended{};
+        extended.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        VkPhysicalDeviceDescriptorIndexingFeatures indexing{};
+        indexing.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        VkPhysicalDeviceBufferDeviceAddressFeatures address{};
+        address.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+        VkPhysicalDeviceDynamicRenderingFeatures dynamic{};
+        dynamic.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+        if (has_indexing) { indexing.pNext = extended.pNext; extended.pNext = &indexing; }
+        if (has_address) { address.pNext = extended.pNext; extended.pNext = &address; }
+        if (has_dynamic_rendering) { dynamic.pNext = extended.pNext; extended.pNext = &dynamic; }
+        features2(device, &extended);
+        runtime_array = indexing.runtimeDescriptorArray != VK_FALSE;
+        partially_bound = indexing.descriptorBindingPartiallyBound != VK_FALSE;
+        device_address = address.bufferDeviceAddress != VK_FALSE;
+        dynamic_rendering = dynamic.dynamicRendering != VK_FALSE;
+      }
+    }
+  }
+  return "{\"shaderInt64\":" + std::to_string(base_flag(base.shaderInt64)) +
+         ",\"depthClamp\":" + std::to_string(base_flag(base.depthClamp)) +
+         ",\"shaderClipDistance\":" + std::to_string(base_flag(base.shaderClipDistance)) +
+         ",\"sampleRateShading\":" + std::to_string(base_flag(base.sampleRateShading)) +
+         ",\"independentBlend\":" + std::to_string(base_flag(base.independentBlend)) +
+         ",\"runtimeDescriptorArray\":" + std::to_string(runtime_array) +
+         ",\"descriptorBindingPartiallyBound\":" + std::to_string(partially_bound) +
+         ",\"bufferDeviceAddress\":" + std::to_string(device_address) +
+         ",\"dynamicRendering\":" + std::to_string(dynamic_rendering) + "}";
+}
+
 // Uses only functions from the selected loader, never this proxy's exports.
 // A custom selection requires Vulkan 1.2 driver identity support. RP6/T30
 // supports this; failing explicitly is safer than guessing from a GPU name.
@@ -275,7 +338,8 @@ bool VerifyInstance(VkInstance instance, uint32_t requested_api,
                     ",\"device_id\":" + std::to_string(basic.deviceID) +
                     ",\"driver_id\":" + std::to_string(driver.driverID) +
                     ",\"driver_name\":" + Quote(driver.driverName) +
-                    ",\"driver_info\":" + Quote(driver.driverInfo) + "}";
+                    ",\"driver_info\":" + Quote(driver.driverInfo) +
+                    ",\"features\":" + CapabilityJson(instance, devices[i], requested_api, basic.apiVersion) + "}";
   }
   devices_json += "]";
   return true;

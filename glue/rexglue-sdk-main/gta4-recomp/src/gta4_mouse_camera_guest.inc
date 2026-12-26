@@ -2439,6 +2439,7 @@ extern "C" void sub_82542F80(PPCContext& ctx, uint8_t* base) {
   gta4::input::MouseRotation native_mouse{};
   uint32_t native_control = 0;
   bool native_yaw_allowed = true;
+  bool keep_camera_angle = false;
 	REX_FUNC_PROLOGUE();
 	PPCRegister temp{};
 	uint32_t ea{};
@@ -3434,6 +3435,7 @@ loc_8254357C:
 	ctx.lr = 0x825435E8;
 	sub_8253C3A8(ctx, base);
 native_control = ctx.r27.u32;
+keep_camera_angle = gta4::input::KeepCameraAngle(base, native_control);
 loc_825435E8:
 	// lbz r11,906(r31)
 	ctx.r11.u64 = REX_LOAD_U8(ctx.r31.u32 + 906);
@@ -3844,7 +3846,7 @@ loc_82543868:
 	temp.u32 = REX_LOAD_U32(ctx.r29.u32 + 36);
 	ctx.f28.f64 = double(temp.f32);
 	// fadds f0,f29,f0
-	ctx.f0.f64 = double(float(ctx.f29.f64 + ctx.f0.f64));
+	if (!keep_camera_angle) ctx.f0.f64 = double(float(ctx.f29.f64 + ctx.f0.f64));
 	// fneg f29,f28
 	ctx.f29.u64 = ctx.f28.u64 ^ 0x8000000000000000;
 	// frsp f31,f1
@@ -3975,7 +3977,7 @@ loc_82543938:
 	temp.u32 = REX_LOAD_U32(ctx.r31.u32 + 772);
 	ctx.f0.f64 = double(temp.f32);
 	// fadds f0,f0,f26
-	ctx.f0.f64 = double(float(ctx.f0.f64 + ctx.f26.f64));
+	if (!keep_camera_angle) ctx.f0.f64 = double(float(ctx.f0.f64 + ctx.f26.f64));
 native_mouse.pitch = gta4::input::ConstrainMousePitch(ctx.f0.f64, native_mouse.pitch, ctx.f24.f64, ctx.f19.f64);
 ctx.f0.f64 += native_mouse.pitch;
 	// lfs f13,784(r31)
@@ -5065,6 +5067,7 @@ extern "C" void sub_8253AB20(PPCContext& ctx, uint8_t* base) {
   gta4::input::MouseRotation native_mouse{};
   uint32_t native_control = 0;
   double native_pitch_lower = 0, native_pitch_upper = 0;
+  bool keep_camera_angle = false;
 	REX_FUNC_PROLOGUE();
 	PPCRegister temp{};
 	uint32_t ea{};
@@ -5528,6 +5531,7 @@ loc_8253AE14:
 	ctx.lr = 0x8253AE3C;
 	sub_825383B0(ctx, base);
 native_control = ctx.r18.u32;
+keep_camera_angle = gta4::input::KeepCameraAngle(base, native_control);
 	// mr r4,r18
 	ctx.r4.u64 = ctx.r18.u64;
 	// mr r3,r31
@@ -6998,7 +7002,7 @@ loc_8253B7A8:
 loc_8253B7BC:
 	// fadds f0,f30,f10
 	ctx.fpscr.disableFlushMode();
-	ctx.f0.f64 = double(float(ctx.f30.f64 + ctx.f10.f64));
+	ctx.f0.f64 = keep_camera_angle ? ctx.f10.f64 : double(float(ctx.f30.f64 + ctx.f10.f64));
 	// fneg f13,f31
 	ctx.f13.u64 = ctx.f31.u64 ^ 0x8000000000000000;
 	// fcmpu cr6,f0,f13
@@ -7022,6 +7026,7 @@ loc_8253B7E0:
 	ctx.fpscr.disableFlushMode();
 	temp.u32 = REX_LOAD_U32(ctx.r23.u32 + 3400);
 	ctx.f13.f64 = double(temp.f32);
+	if (keep_camera_angle) goto loc_8253B848;
 	// cmplwi cr6,r22,0
 	ctx.cr6.compare<uint32_t>(ctx.r22.u32, 0, ctx.xer);
 	// beq cr6,0x8253b848
@@ -7361,7 +7366,7 @@ loc_8253B9E0:
 	// fneg f12,f13
 	ctx.f12.u64 = ctx.f13.u64 ^ 0x8000000000000000;
 	// fadds f0,f31,f0
-	ctx.f0.f64 = double(float(ctx.f31.f64 + ctx.f0.f64));
+	if (!keep_camera_angle) ctx.f0.f64 = double(float(ctx.f31.f64 + ctx.f0.f64));
 	// frsp f11,f1
 	ctx.f11.f64 = double(float(ctx.f1.f64));
 	// fcmpu cr6,f0,f12
@@ -8735,7 +8740,8 @@ ctx.f1.f64 += native_mouse.yaw;
 	// bl 0x82369828
 	ctx.lr = 0x82538F98;
 	sub_82369828(ctx, base);
-if (native_mouse.moving() || gta4::input::MouseHoldingAim(base, native_control)) {
+if (native_mouse.moving() || gta4::input::MouseHoldingAim(base, native_control) ||
+    gta4::input::KeepCameraAngle(base, native_control)) {
   gta4::input::StoreU32(base, ctx.r31.u32 + 436, std::bit_cast<uint32_t>(float(ctx.f1.f64)));
   goto loc_82539028;
 }

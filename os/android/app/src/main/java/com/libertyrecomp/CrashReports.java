@@ -143,7 +143,7 @@ final class CrashReports {
             case ApplicationExitInfo.REASON_CRASH_NATIVE: return "native crash";
             case ApplicationExitInfo.REASON_ANR: return "not responding (ANR)";
             case ApplicationExitInfo.REASON_INITIALIZATION_FAILURE: return "failed to start";
-            case ApplicationExitInfo.REASON_LOW_MEMORY: return "killed by the system: low memory";
+            case ApplicationExitInfo.REASON_LOW_MEMORY: return "Android recorded a low-memory process exit";
             case ApplicationExitInfo.REASON_EXCESSIVE_RESOURCE_USAGE: return "killed by the system: excessive resource use";
             case ApplicationExitInfo.REASON_EXIT_SELF: return "the game exited with an error";
             case ApplicationExitInfo.REASON_SIGNALED: return "killed by a signal";
@@ -195,9 +195,15 @@ final class CrashReports {
         }
         text.append("memory at exit: pss ").append(exit.getPss() / 1024).append(" MB, rss ")
                 .append(exit.getRss() / 1024).append(" MB\n");
+        if (exit.getReason() == ApplicationExitInfo.REASON_LOW_MEMORY) {
+            text.append("This describes process termination. See the stall and progress reports for earlier activity.\n");
+        }
         text.append('\n');
 
-        String launch = read(new File(dataRoot, "last_launch.txt"));
+        File launchFile = new File(dataRoot, "last_launch.txt");
+        boolean overwritten = launchFile.lastModified() > exit.getTimestamp();
+        String launch = overwritten ? "" : read(launchFile);
+        if (overwritten) text.append("Launch details now belong to a later session.\n\n");
         if (!launch.isEmpty()) {
             text.append("---- last launch (device, GPU, driver)\n").append(launch).append('\n');
         }
@@ -208,7 +214,7 @@ final class CrashReports {
             if (trace_text.length() > 60000) trace_text = trace_text.substring(0, 60000) + "\n...";
             text.append("---- trace\n").append(trace_text).append('\n');
         }
-        String runtimeLog = newestRuntimeLog(dataRoot);
+        String runtimeLog = overwritten ? "" : newestRuntimeLog(dataRoot, exit.getTimestamp());
         if (!runtimeLog.isEmpty()) text.append("---- runtime log (end)\n").append(runtimeLog).append('\n');
 
         File report = new File(dir, "crash-" + stamp + ".txt");
@@ -290,6 +296,14 @@ final class CrashReports {
         try (ZipOutputStream zos = new ZipOutputStream(new FileOutputStream(zipFile))) {
             addTextEntry(zos, "summary.txt", summary.toString());
             addFileIfPresent(zos, new File(dataRoot, "last_launch.txt"), "last_launch.txt", 256 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, GpuWatchdog.REPORT_NAME),
+                    GpuWatchdog.REPORT_NAME, 16 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, GpuWatchdog.GAME_REPORT_NAME),
+                    GpuWatchdog.GAME_REPORT_NAME, 16 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, GpuWatchdog.PROGRESS_NAME),
+                    GpuWatchdog.PROGRESS_NAME, 16 * 1024);
+            addFileIfPresent(zos, new File(dataRoot, GpuWatchdog.PLAYER_REPORT_NAME),
+                    GpuWatchdog.PLAYER_REPORT_NAME, 16 * 1024);
             addFileIfPresent(zos, new File(dataRoot, "driver.txt"), "driver.txt", 32 * 1024);
             addFileIfPresent(zos, new File(dataRoot, "args.txt"), "args.txt", 64 * 1024);
             addFileIfPresent(zos, new File(dataRoot, "env.txt"), "env.txt", 32 * 1024);
@@ -361,7 +375,7 @@ final class CrashReports {
         }
     }
 
-    private static String newestRuntimeLog(File dataRoot) {
+    private static String newestRuntimeLog(File dataRoot, long exitTime) {
         List<File> candidates = new ArrayList<>();
         for (String sub : new String[] {
                 "LibertyRecomp/logs", "Liberty Recompiled/logs", "LibertyRecomp/Diagnostics"}) {
@@ -369,9 +383,14 @@ final class CrashReports {
                     f -> f.isFile() && f.getName().endsWith(".log"));
             if (logs != null) Collections.addAll(candidates, logs);
         }
-        if (candidates.isEmpty()) return "";
-        File newest = candidates.get(0);
-        for (File log : candidates) if (log.lastModified() > newest.lastModified()) newest = log;
+        File newest = null;
+        for (File log : candidates) {
+            long modified = log.lastModified();
+            if (modified <= exitTime && (newest == null || modified > newest.lastModified())) {
+                newest = log;
+            }
+        }
+        if (newest == null) return "";
         String text = read(newest);
         String[] lines = text.split("\n");
         int from = Math.max(0, lines.length - 80);

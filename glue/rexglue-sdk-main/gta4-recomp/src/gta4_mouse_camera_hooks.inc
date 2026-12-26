@@ -1,5 +1,21 @@
+#if defined(__ANDROID__)
+constexpr bool kDefaultCameraAutoCenter = false;
+#else
+constexpr bool kDefaultCameraAutoCenter = true;
+#endif
+
+REXCVAR_DEFINE_BOOL(gta4_camera_auto_center, kDefaultCameraAutoCenter, "GTA IV/Input/Camera",
+                    "Automatically return the player follow camera toward its default angle");
+
 namespace gta4::input {
 namespace {
+
+bool KeepCameraAngle(uint8_t* base, uint32_t control) {
+  if (!control || REXCVAR_GET(gta4_camera_auto_center)) return false;
+  const auto epoch = ReadEpoch();
+  return epoch.valid && !epoch.frontend_active &&
+      LoadU32(base, control + kControlUserIndexOffset) == epoch.state.user_index;
+}
 
 MouseRotation TakeMouseRotation(uint8_t* base, uint32_t control, uint32_t camera,
                                 double fov, bool wrap_yaw = true) {

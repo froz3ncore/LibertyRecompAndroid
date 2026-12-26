@@ -16,6 +16,7 @@
 #include <vector>
 
 #include <rex/ui/vulkan/instance.h>
+#include <rex/ui/vulkan/gpu_watchdog.h>
 
 namespace rex {
 namespace ui {
@@ -291,13 +292,15 @@ class VulkanDevice {
   // once for a UINT64_MAX timeout (found by pinyon-shift), which callers took
   // for a failure.
   VkResult WaitForFences(uint32_t fence_count, const VkFence* fences, VkBool32 wait_all) const {
-    for (;;) {
-      const VkResult result = functions_.vkWaitForFences(device_, fence_count, fences, wait_all,
-                                                         UINT64_C(1000000000));
-      if (result != VK_TIMEOUT) {
-        return result;
+    return WatchGpuCall("vkWaitForFences", [&] {
+      for (;;) {
+        const VkResult result = functions_.vkWaitForFences(device_, fence_count, fences, wait_all,
+                                                           UINT64_C(1000000000));
+        if (result != VK_TIMEOUT) {
+          return result;
+        }
       }
-    }
+    });
   }
 
   template <typename Object>

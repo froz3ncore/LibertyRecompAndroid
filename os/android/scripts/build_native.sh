@@ -1,7 +1,7 @@
 #!/bin/bash
 # Configure (once), build and stage the native side for the APK:
 #   jniLibs/arm64-v8a  libmain.so, librexruntime*.so, librexgpu-*.so,
-#                      libamd_fidelityfx_vk*.so, libSDL3*.so, libc++_shared.so
+#                      libamd_fidelityfx_vk*.so, libliberty_fx.so, libSDL3*.so, libc++_shared.so
 #   assets/Resources   fonts, button prompts, the RPF key and temporal shaders
 #
 # usage: build_native.sh [jobs]      (default: number of CPUs - 2)
@@ -79,14 +79,16 @@ TEMPORAL_BIN="$BUILD_DIR/glue/rexglue-sdk/src/graphics/generated/gta4_native/tem
 [ -s "$TEMPORAL_BIN" ] || { echo "!! missing temporal shaders: $TEMPORAL_BIN"; exit 1; }
 FFX_LIBS=("$REX_OUT_DIR"/libamd_fidelityfx_vk*.so)
 [ -s "${FFX_LIBS[0]}" ] || { echo "!! missing FidelityFX Vulkan library in $REX_OUT_DIR"; exit 1; }
+[ -s "$REX_OUT_DIR/libliberty_fx.so" ] || { echo "!! missing the FX compiler in $REX_OUT_DIR"; exit 1; }
 
 echo "== staging libraries"
 mkdir -p "$JNILIBS"
 # Only the engine's libraries; the driver proxy's come from build_driver_proxy.sh.
-rm -f "$JNILIBS"/libmain.so "$JNILIBS"/libliberty_install.so "$JNILIBS"/librexruntime.so "$JNILIBS"/librexgpu-*.so "$JNILIBS"/libamd_fidelityfx_vk*.so "$JNILIBS"/libSDL3.so "$JNILIBS"/libc++_shared.so
+rm -f "$JNILIBS"/libmain.so "$JNILIBS"/libliberty_install.so "$JNILIBS"/libliberty_fx.so "$JNILIBS"/librexruntime.so "$JNILIBS"/librexgpu-*.so "$JNILIBS"/libamd_fidelityfx_vk*.so "$JNILIBS"/libSDL3.so "$JNILIBS"/libc++_shared.so
 for so in "$BUILD_DIR"/glue/gta4-recomp/libmain.so \
           "$BUILD_DIR"/glue/gta4-recomp/libliberty_install.so "$REX_OUT_DIR"/librexruntime.so \
-          "$REX_OUT_DIR"/librexgpu-*.so "${FFX_LIBS[@]}" "$REX_OUT_DIR"/libSDL3.so; do
+          "$REX_OUT_DIR"/librexgpu-*.so "${FFX_LIBS[@]}" "$REX_OUT_DIR"/libSDL3.so \
+          "$REX_OUT_DIR"/libliberty_fx.so; do
   [ -f "$so" ] || continue
   # Packaged unstripped by default so ndk-stack and simpleperf can resolve
   # frames. STRIP=1 makes a smaller APK.
@@ -106,6 +108,8 @@ python "$(cygpath -m "$DIRECT_CALLS")" check "$(cygpath -m "$NM_OUT")" || {
   echo "!! run: direct_calls.py hooks <llvm-nm libmain.so> && direct_calls.py apply, then rebuild"; exit 1; }
 rm -f "$NM_OUT"
 for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf \
+    Java_com_libertyrecomp_GpuWatchdog_nativeFailure \
+    Java_com_libertyrecomp_GpuWatchdog_nativeGameProgress \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerSubmit \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerStatus \
     Java_com_libertyrecomp_LibertyActivity_nativeTrainerState \
@@ -123,6 +127,9 @@ for symbol in SDL_main Java_com_libertyrecomp_LibertyActivity_nativeGetPerf \
   "$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libmain.so" | grep -E " $symbol$" >/dev/null || {
     echo "!! $symbol is not exported from libmain.so"; exit 1; }
 done
+"$NDK_BIN/llvm-nm" -D --defined-only "$JNILIBS/libliberty_fx.so" | \
+    grep -E ' Java_com_libertyrecomp_PostFxSettings_nativeInspect$' >/dev/null || {
+  echo "!! missing the FX compiler JNI export"; exit 1; }
 # Every DT_NEEDED entry must be either staged here or a system library.
 for so in "$JNILIBS"/*.so; do
   for need in $("$NDK_BIN/llvm-readelf" -d "$so" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do

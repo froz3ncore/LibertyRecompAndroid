@@ -1,7 +1,9 @@
 # Installation and first launch
 
 Before you start, check that your device meets the [requirements](../../README.md#device-requirements):
-an Adreno 6xx/7xx GPU, Android 10+, about 15 GB free, and a controller.
+Android 10+, a Vulkan-capable GPU, about 15 GB free, and a controller. Adreno 6xx/7xx
+devices can use the bundled Turnip driver. Mali and Immortalis use the system driver.
+See the [required Vulkan features](ADVANCED.md#driver-selection-drivertxt).
 
 You need two files from your own copy of the game:
 
@@ -62,6 +64,9 @@ launcher fills them in by itself.
 
 **Episodes later.** Once the game is installed, the panel shows **Reinstall or add episodes**.
 Choose only the episode files and press **Install episodes**.
+
+Use **Play an episode** in the launcher to start directly in an installed episode.
+The game uses that episode's usual save-loading flow.
 
 ## 4. Alternative: the `install/` folder
 
@@ -150,7 +155,7 @@ saves.
 
 | Symptom | What to check |
 |---|---|
-| A dialog says no usable Vulkan driver / Vulkan 1.2 is needed | The GPU is not supported, see the [requirements](../../README.md#device-requirements). If you created `driver.txt`, delete it. Details are in `files/last_launch.txt`. |
+| A dialog reports missing Vulkan capabilities | Check `files/last_launch.txt` for the active driver, Vulkan version and missing features. Select System on Mali/Immortalis and try the bundled Turnip on supported Adreno devices. See the [required features](ADVANCED.md#driver-selection-drivertxt). |
 | The game closes after Play (0.5.7.3+: a red crash card on the launcher) | Press **Share report** on the card, or attach `files/crash_reports/crash-*.txt`, to an issue. |
 | The app closes right after launch, without a dialog | An ARMv8.0 CPU (see the [requirements](../../README.md#device-requirements)) or an invalid line in `args.txt`. Deleting `args.txt` restores the defaults. Check `files/last_launch.txt`. |
 | The installer shows **Not selected** | The files are not directly inside `files/install/`, or the disc image does not end in `.iso`. |

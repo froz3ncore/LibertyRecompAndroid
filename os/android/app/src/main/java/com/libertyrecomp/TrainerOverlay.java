@@ -608,6 +608,24 @@ final class TrainerOverlay extends FrameLayout {
         summaryCard.addView(mSettingsSummaryView);
         page.addView(summaryCard);
 
+        LinearLayout postFx = cardRow(context);
+        postFx.addView(rowLabelBlock(context, "FX 滤镜", "局内实时调色，设置自动保存"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout fxControls = verticalBox(context);
+        postFx.addView(actionButton(context, "调整", COLOR_BG_BTN, v -> {
+            TextView button = (TextView) v;
+            if (fxControls.getChildCount() == 0) {
+                // Keep the sliders in this window so SDL keeps presenting during adjustment.
+                fxControls.addView(PostFxSettings.inlineControls(context));
+                button.setText("收起");
+            } else {
+                fxControls.removeAllViews();
+                button.setText("调整");
+            }
+        }));
+        page.addView(postFx);
+        page.addView(fxControls);
+
         page.addView(execRow(context, "重置全部修改状态", "立即关闭无敌/永不通缉/车辆保护/天气时间锁定",
                 "重置", ACTION_RESET_ALL, 0, 0));
 

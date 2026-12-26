@@ -37,6 +37,9 @@
 #include <rex/graphics/gta4_native/light_trace_context.h>
 #include "rex/graphics/gta4_native/phone_trace.h"
 #include <rex/graphics/gta4_native/tv_trace.h>
+#ifdef __ANDROID__
+#include "android/android_game_progress.h"
+#endif
 #include <rex/graphics/gta4_native/fire_escape_trace.h>
 #include <rex/graphics/gta4_native/shadow_distance_util.h>
 #include <rex/graphics/gta4_native/surface_view.h>
@@ -8222,7 +8225,12 @@ extern "C" void sub_827BB138(PPCContext& ctx, uint8_t* base) {
   const uint64_t sequence =
       watching ? g_tv_script_event_sequence.fetch_add(1, std::memory_order_relaxed) + 1 : 0;
 
-  __imp__sub_827BB138(ctx, base);
+  {
+#ifdef __ANDROID__
+    gta4::android_progress::Scope progress(gta4::android_progress::Stage::kTvBind);
+#endif
+    __imp__sub_827BB138(ctx, base);
+  }
 
   const uint32_t result = ctx.r3.u32;
   ObserveTvBinding(base, player, binding_caller, true, result);
@@ -8422,6 +8430,9 @@ extern "C" void sub_82A467D8(PPCContext& ctx, uint8_t* base) {
   g_last_present_frontbuffer.store(command.frontbuffer_texture, std::memory_order_relaxed);
   gta4::zh_overlay::FrameQueue::Instance().CommitFrame(command.submitted_frame);
   SubmitNativeCommand(command);
+#ifdef __ANDROID__
+  gta4::android_progress::guest_presents.fetch_add(1, std::memory_order_relaxed);
+#endif
   ctx.r3.u32 = device;
 }
 

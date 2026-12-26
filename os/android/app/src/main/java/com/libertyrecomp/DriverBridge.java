@@ -32,7 +32,7 @@ import java.util.zip.ZipFile;
  * bundled Mesa Turnip build, "system" forwards to /system/lib64/libvulkan.so.</p>
  *
  * <p>Turnip is the default: the stock Adreno 650 driver exposes a Vulkan 1.1
- * device and the native renderer needs 1.2. {@code driver.txt} next to
+ * device without the features the native renderer uses. {@code driver.txt} next to
  * {@code args.txt} selects "system" instead.</p>
  *
  * <p>Ported from andrewnakas/skate3-android (MIT), which took it from
@@ -42,6 +42,8 @@ final class DriverBridge {
 
     static final String TURNIP = "turnip";
     static final String SYSTEM = "system";
+    // Dimensity uses the device's Vulkan driver with the same capability checks.
+    static final String DIMENSITY = "dimensity";
     /** "custom:NAME" loads an AdrenoTools package unpacked in drivers/NAME next to driver.txt. */
     static final String CUSTOM_PREFIX = "custom:";
 
@@ -66,8 +68,11 @@ final class DriverBridge {
                                     String driverFilename, boolean custom,
                                     boolean allowSystemFallback);
 
-    /** VK_API_VERSION_1_2: the native renderer's minimum. */
-    private static final long VULKAN_1_2 = (1L << 22) | (2L << 12);
+    private static final long VULKAN_1_1 = (1L << 22) | (1L << 12);
+    private static final String[] REQUIRED_FEATURES = {
+            "depthClamp", "sampleRateShading", "independentBlend", "runtimeDescriptorArray",
+            "descriptorBindingPartiallyBound", "bufferDeviceAddress", "dynamicRendering",
+    };
 
     /** Loads and initializes the proxy. Returns the native status JSON. */
     static synchronized String initialize(Context context, String mode) {
@@ -95,12 +100,10 @@ final class DriverBridge {
                 custom = true;
                 Log.i(TAG, "custom driver " + name + " library=" + library);
             } catch (IOException | RuntimeException e) {
-                Log.e(TAG, "custom driver unusable, using the bundled Turnip", e);
-                mode = TURNIP;
-                custom = true;
+                Log.e(TAG, "custom driver unusable, using the system driver", e);
             }
         }
-        if (custom && LIBRARY.equals(library)) {
+        if (TURNIP.equals(mode)) {
             try {
                 driverDir = prepareBundle(context);
             } catch (IOException | RuntimeException e) {
@@ -149,23 +152,31 @@ final class DriverBridge {
         org.json.JSONArray devices = json.optJSONArray("devices");
         long best = 0;
         String name = "unknown GPU";
+        String missing = "";
         for (int i = 0; devices != null && i < devices.length(); ++i) {
             JSONObject device = devices.optJSONObject(i);
             if (device == null) continue;
             long api = device.optLong("api_version", 0);
+            JSONObject features = device.optJSONObject("features");
+            java.util.StringJoiner absent = new java.util.StringJoiner(", ");
+            if (features != null) {
+                for (String feature : REQUIRED_FEATURES) {
+                    if (features.optInt(feature, -1) == 0) absent.add(feature);
+                }
+            }
+            if (api >= VULKAN_1_1 && absent.length() == 0) return null;
             if (api >= best) {
                 best = api;
                 name = device.optString("name", name);
+                missing = absent.toString();
             }
         }
-        if (best >= VULKAN_1_2) return null;
         String fallbackFrom = json.optString("fallback_from");
-        return "This device's GPU (" + name + ") only offers Vulkan " + (best >> 22) + "."
-                + ((best >> 12) & 0x3FF) + " through its own driver, and the game needs Vulkan 1.2."
-                + (fallbackFrom.isEmpty()
-                        ? "\n\nIf driver.txt says \"system\", delete it to use the bundled Turnip driver."
-                        : "\n\nThe selected custom driver (the bundled Turnip unless driver.txt names "
-                                + "another) could not be used either: " + fallbackFrom);
+        String reason = best < VULKAN_1_1
+                ? name + " reports Vulkan " + (best >> 22) + "." + ((best >> 12) & 0x3FF)
+                        + ". The renderer requires Vulkan 1.1 or newer with the required GPU features."
+                : name + " is missing Vulkan features required by the renderer:\n" + missing;
+        return reason + (fallbackFrom.isEmpty() ? "" : "\n\nCustom driver fallback: " + fallbackFrom);
     }
 
     /** Copies an unpacked package from external storage into exec-capable private storage. */
