@@ -3136,25 +3136,24 @@ public class LauncherActivity extends Activity {
         new Thread(() -> {
             List<SaveManager.SaveSlotInfo> saves = SaveManager.listSaves(mDataRoot);
             String targetXuid = SaveManager.resolveTargetXuid(mDataRoot);
-            List<String> xuids = SaveManager.listXuids(mDataRoot);
-            boolean multiXuid = xuids.size() > 1;
+            Map<String, List<SaveManager.SaveSlotInfo>> savesByProfile = new LinkedHashMap<>();
             List<android.graphics.Bitmap> thumbs = new ArrayList<>(saves.size());
             for (SaveManager.SaveSlotInfo s : saves) {
+                savesByProfile.computeIfAbsent(s.xuid, xuid -> new ArrayList<>()).add(s);
                 thumbs.add(s.loadThumbnail());
             }
             mMain.post(() -> {
                 if (mSaveListContainer != listView) return;
                 listView.removeAllViews();
                 if (xuidView != null) {
-                    xuidView.setText(tr("当前导入目标 XUID：", "Import target XUID: ") + targetXuid
+                    xuidView.setText(tr("当前导入目标：", "Import target: ") + saveProfileLabel(targetXuid)
                             + (saves.isEmpty() ? ""
                             : tr("  ·  共 " + saves.size() + " 个存档",
                                  "  ·  " + saves.size() + " save(s)")));
                 }
                 if (exportAllBtn != null) {
                     exportAllBtn.setEnabled(!saves.isEmpty());
-                    exportAllBtn.setOnClickListener(v -> launchSaveExportPicker(
-                            saves, "GTA4-Saves-Backup-" + saveDateStamp() + ".zip"));
+                    exportAllBtn.setOnClickListener(v -> exportSaveProfile(savesByProfile));
                 }
                 if (saves.isEmpty()) {
                     TextView empty = text(tr(
@@ -3197,7 +3196,7 @@ public class LauncherActivity extends Activity {
                     String meta = slot.slotName + "  ·  " + slot.episodeTag
                             + "  ·  " + formatSize(slot.payloadBytes)
                             + "\n" + df.format(new java.util.Date(slot.modifiedMs))
-                            + (multiXuid ? ("  ·  XUID " + slot.xuid) : "")
+                            + (savesByProfile.size() > 1 ? ("  ·  " + saveProfileLabel(slot.xuid)) : "")
                             + (slot.hasHeader ? "" : tr("  ·  [缺少 .header]", "  ·  [missing .header]"));
                     infoCol.addView(text(meta, 11, slot.hasHeader ? R.color.picker_muted : R.color.picker_error),
                             matchWrap(dp(2)));
@@ -3208,7 +3207,6 @@ public class LauncherActivity extends Activity {
                     row.addView(infoCol, infoParams);
 
                     Button exportOne = button(tr("导出", "Export"), false);
-                    exportOne.setEnabled(slot.hasHeader);
                     exportOne.setOnClickListener(v -> launchSaveExportPicker(
                             java.util.Collections.singletonList(slot),
                             "GTA4-" + slot.slotName + "-" + saveDateStamp() + ".zip"));
@@ -3218,6 +3216,31 @@ public class LauncherActivity extends Activity {
                 }
             });
         }, "SaveScan").start();
+    }
+
+    private String saveProfileLabel(String xuid) {
+        return SaveManager.SHARED_XUID.equals(xuid)
+                ? tr("共享存档", "Shared saves") : "XUID " + xuid;
+    }
+
+    private void exportSaveProfile(Map<String, List<SaveManager.SaveSlotInfo>> savesByProfile) {
+        String filename = "GTA4-Saves-Backup-" + saveDateStamp() + ".zip";
+        if (savesByProfile.size() == 1) {
+            launchSaveExportPicker(savesByProfile.values().iterator().next(), filename);
+        } else if (!savesByProfile.isEmpty()) {
+            List<String> profiles = new ArrayList<>(savesByProfile.keySet());
+            String[] labels = new String[profiles.size()];
+            for (int i = 0; i < profiles.size(); i++) {
+                String profile = profiles.get(i);
+                labels[i] = saveProfileLabel(profile) + " · " + savesByProfile.get(profile).size();
+            }
+            new AlertDialog.Builder(this)
+                    .setTitle(tr("选择要导出的存档账号", "Choose a save profile to export"))
+                    .setItems(labels, (dialog, index) -> launchSaveExportPicker(
+                            savesByProfile.get(profiles.get(index)), filename))
+                    .setNegativeButton(tr("取消", "Cancel"), null)
+                    .show();
+        }
     }
 
     private static String saveDateStamp() {
@@ -3266,7 +3289,7 @@ public class LauncherActivity extends Activity {
         setBusy(true, tr("正在打包导出存档...", "Exporting save backup..."));
         new Thread(() -> {
             String err = null;
-            try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+            try (OutputStream out = getContentResolver().openOutputStream(uri, "wt")) {
                 if (out == null) throw new IOException("cannot open output stream");
                 SaveManager.exportToZip(slots, out, appVersionName());
             } catch (IOException | RuntimeException e) {
@@ -3309,8 +3332,8 @@ public class LauncherActivity extends Activity {
                             .setTitle(tr("存档校验失败", "Invalid save archive"))
                             .setMessage(tr("无法导入该文件：\n", "Cannot import this archive:\n")
                                     + (finalErr != null ? finalErr : "unknown error")
-                                    + tr("\n\n仅支持本移植版导出的 Xbox 360 存档 ZIP（含存档主体与 .header）。",
-                                         "\n\nOnly LibertyRecomp Xbox 360 save ZIPs with valid .header files are supported."))
+                                    + tr("\n\n请选择 LibertyRecomp 的 GTA IV Xbox 360 存档 ZIP。",
+                                         "\n\nChoose a LibertyRecomp GTA IV Xbox 360 save ZIP."))
                             .setPositiveButton(tr("确定", "OK"), null)
                             .show();
                 }
@@ -3323,7 +3346,7 @@ public class LauncherActivity extends Activity {
         List<SaveManager.SaveSlotInfo> currentSaves = SaveManager.listSaves(mDataRoot);
         Map<String, SaveManager.SaveSlotInfo> occupied = new LinkedHashMap<>();
         for (SaveManager.SaveSlotInfo cur : currentSaves) {
-            if (cur.xuid.equalsIgnoreCase(targetXuid)) {
+            if (cur.xuid.equals(targetXuid)) {
                 occupied.put(cur.slotName, cur);
             }
         }
@@ -3341,8 +3364,8 @@ public class LauncherActivity extends Activity {
         card.addView(title);
 
         card.addView(text(tr(
-                "已通过完整性校验，共 " + plan.slots.size() + " 个存档；将自动适配当前 XUID (" + targetXuid + ")。",
-                "Validated " + plan.slots.size() + " save(s). Adapting to XUID " + targetXuid + "."),
+                "已检查 " + plan.slots.size() + " 个存档，将导入到" + saveProfileLabel(targetXuid) + "。",
+                "Validated " + plan.slots.size() + " save(s). Importing to " + saveProfileLabel(targetXuid) + "."),
                 12, R.color.picker_muted), matchWrap(dp(4)));
 
         LinearLayout content = new LinearLayout(this);
@@ -3502,13 +3525,13 @@ public class LauncherActivity extends Activity {
             mMain.post(() -> {
                 setBusy(false, null);
                 if (finalOutcome != null) {
-                    toast(tr("成功导入 " + finalOutcome.importedCount + " 个存档到 XUID "
-                                    + finalOutcome.targetXuid
+                    toast(tr("成功导入 " + finalOutcome.importedCount + " 个存档到"
+                                    + saveProfileLabel(finalOutcome.targetXuid)
                                     + (finalOutcome.backedUpCount > 0
                                        ? ("（已自动备份 " + finalOutcome.backedUpCount + " 个原存档）")
                                        : "") + "。",
-                            "Imported " + finalOutcome.importedCount + " save(s) for XUID "
-                                    + finalOutcome.targetXuid
+                            "Imported " + finalOutcome.importedCount + " save(s) to "
+                                    + saveProfileLabel(finalOutcome.targetXuid)
                                     + (finalOutcome.backedUpCount > 0
                                        ? (" (" + finalOutcome.backedUpCount + " backed up)")
                                        : "") + "."));

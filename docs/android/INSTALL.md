@@ -146,10 +146,18 @@ keeps overriding whatever the new version changed. To get the new defaults, dele
 `Android/data/com.libertyrecomp/files/args.txt` before launching the new version. If you had
 custom settings, apply them again afterwards.
 
-If Android refuses to install over the old version (a signature mismatch between builds from
-different machines), uninstall it first. **Back up `LibertyRecomp/saves/` before you do:**
-uninstalling an app deletes its `Android/data` folder, which contains the installed game and your
-saves.
+If the two APKs have different signing certificates, use **Save Manager → Export** in the old
+launcher and save the ZIP outside `Android/data` before uninstalling. If that launcher has no
+Save Manager, copy `LibertyRecomp/saves/` out of the app folder first. Uninstalling deletes the app's
+`Android/data` folder, including the installed game. After installing the new APK, use
+**Save Manager → Import Save (.zip)** to restore your slots.
+
+Save Manager accepts LibertyRecomp v1 save ZIPs and backups that include the `saves/` directory
+structure. Imports made before the first game launch use the shared save profile. Older Android
+SaveFix builds also used that profile (`0000000000000000`). The game shows those slots alongside
+the current profile, with the current profile taking priority when both have the same slot name.
+The launcher can export each profile separately. When an import replaces an existing slot in its
+target profile, the original is backed up to `LibertyRecomp/save_backups/`.
 
 ## Troubleshooting
 

@@ -171,7 +171,7 @@ class ContentManager {
   std::unique_ptr<ContentPackage> ResolvePackage(const std::string_view root_name, uint64_t xuid,
                                                  const XCONTENT_AGGREGATE_DATA& data);
 
-  bool ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  bool ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data, bool include_shared = true);
   X_RESULT CreateContent(const std::string_view root_name, uint64_t xuid,
                          const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT OpenContent(const std::string_view root_name, uint64_t xuid,
@@ -181,7 +181,8 @@ class ContentManager {
                                std::vector<uint8_t>* buffer);
   X_RESULT SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
                                std::vector<uint8_t> buffer);
-  X_RESULT DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  X_RESULT DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                        bool include_shared = true);
   X_RESULT UnmountContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
   X_RESULT UnmountAndDeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
 
@@ -205,7 +206,9 @@ class ContentManager {
  private:
   std::filesystem::path ResolvePackageRoot(uint64_t xuid, XContentType content_type,
                                            uint32_t title_id = -1);
-  std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data);
+  std::filesystem::path ResolvePackagePath(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                           uint64_t* package_xuid = nullptr,
+                                           bool include_shared = true);
   std::filesystem::path ResolvePackageHeaderPath(const std::string_view file_name, uint64_t xuid,
                                                  uint32_t title_id,
                                                  XContentType content_type) const;

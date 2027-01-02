@@ -137,7 +137,9 @@ std::filesystem::path ContentManager::ResolvePackageRoot(uint64_t xuid, XContent
 }
 
 std::filesystem::path ContentManager::ResolvePackagePath(uint64_t xuid,
-                                                         const XCONTENT_AGGREGATE_DATA& data) {
+                                                         const XCONTENT_AGGREGATE_DATA& data,
+                                                         uint64_t* package_xuid,
+                                                         [[maybe_unused]] bool include_shared) {
   uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
 
   // DLCs are stored in common directory
@@ -147,8 +149,26 @@ std::filesystem::path ContentManager::ResolvePackagePath(uint64_t xuid,
 
   // Content path:
   // content_root/xuid/title_id/content_type/data_file_name/
-  auto package_root = ResolvePackageRoot(used_xuid, data.content_type, data.title_id);
-  return package_root / rex::to_path(data.file_name());
+  const auto filename = rex::to_path(data.file_name());
+  auto path = ResolvePackageRoot(used_xuid, data.content_type, data.title_id) / filename;
+#if REX_PLATFORM_ANDROID
+  const auto title_id = data.title_id == kCurrentlyRunningTitleId ? kernel_state_->title_id()
+                                                                 : uint32_t(data.title_id);
+  if (include_shared && used_xuid == xuid && xuid != 0 && title_id == 0x545407F2 &&
+      data.content_type == XContentType::kSavedGame) {
+    // Older Android builds and imports before the first launch use the shared profile.
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) && !ec) {
+      auto shared = ResolvePackageRoot(0, data.content_type, title_id) / filename;
+      if (std::filesystem::is_directory(shared, ec)) {
+        path = std::move(shared);
+        used_xuid = 0;
+      }
+    }
+  }
+#endif
+  if (package_xuid) *package_xuid = used_xuid;
+  return path;
 }
 
 std::filesystem::path ContentManager::ResolvePackageHeaderPath(const std::string_view file_name,
@@ -243,6 +263,17 @@ std::vector<XCONTENT_AGGREGATE_DATA> ContentManager::ListContentForUser(
   }
 
   auto common = ListContent(device_id, 0, content_type, title_id);
+#if REX_PLATFORM_ANDROID
+  const auto resolved_title = title_id == kCurrentlyRunningTitleId ? kernel_state_->title_id()
+                                                                   : title_id;
+  if (resolved_title == 0x545407F2 && content_type == XContentType::kSavedGame) {
+    std::unordered_set<std::string> personal_slots;
+    for (const auto& entry : result) personal_slots.insert(entry.file_name());
+    std::erase_if(common, [&](const auto& entry) {
+      return personal_slots.contains(entry.file_name());
+    });
+  }
+#endif
   result.insert(result.end(), std::make_move_iterator(common.begin()),
                 std::make_move_iterator(common.end()));
   return result;
@@ -259,9 +290,10 @@ std::unique_ptr<ContentPackage> ContentManager::ResolvePackage(
   return package;
 }
 
-bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+bool ContentManager::ContentExists(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                   bool include_shared) {
   if (!IsMarketplacePackageAuthorized(data)) return false;
-  auto path = ResolvePackagePath(xuid, data);
+  auto path = ResolvePackagePath(xuid, data, nullptr, include_shared);
   const bool exists = std::filesystem::exists(path);
   if (data.content_type == XContentType::kSavedGame) {
     REXSYS_DEBUG("[PortableSave] Probe package='{}' path='{}' exists={}", data.file_name(),
@@ -353,7 +385,7 @@ X_RESULT ContentManager::CreateContent(const std::string_view root_name, uint64_
     }
   }
 
-  auto package_path = ResolvePackagePath(xuid, data);
+  auto package_path = ResolvePackagePath(xuid, data, nullptr, false);
   if (std::filesystem::exists(package_path)) {
     return X_ERROR_ALREADY_EXISTS;
   }
@@ -391,14 +423,14 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name, uint64_t 
     }
   }
 
-  auto package_path = ResolvePackagePath(xuid, data);
+  uint64_t package_xuid = 0;
+  auto package_path = ResolvePackagePath(xuid, data, &package_xuid);
   if (!std::filesystem::exists(package_path)) {
     return X_ERROR_FILE_NOT_FOUND;
   }
-  auto package = ResolvePackage(root_name, xuid, data);
-  assert_not_null(package);
+  auto package = std::make_unique<ContentPackage>(kernel_state_, root_name, data, package_path);
   package->LoadPackageLicenseMask(ResolvePackageHeaderPath(
-      data.file_name(), xuid, data.title_id, data.content_type));
+      data.file_name(), package_xuid, data.title_id, data.content_type));
   content_license = package->GetPackageLicense();
 
   {
@@ -480,7 +512,8 @@ X_RESULT ContentManager::SetContentThumbnail(uint64_t xuid, const XCONTENT_AGGRE
   }
 }
 
-X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data) {
+X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_DATA& data,
+                                       bool include_shared) {
   auto global_lock = global_critical_region_.Acquire();
 
   if (IsContentOpen(data)) {
@@ -488,16 +521,16 @@ X_RESULT ContentManager::DeleteContent(uint64_t xuid, const XCONTENT_AGGREGATE_D
     return X_ERROR_ACCESS_DENIED;
   }
 
-  auto package_path = ResolvePackagePath(xuid, data);
+  uint64_t package_xuid = 0;
+  auto package_path = ResolvePackagePath(xuid, data, &package_xuid, include_shared);
   std::error_code ec;
   auto dir_removed = std::filesystem::remove_all(package_path, ec);
   if (ec) {
     return X_ERROR_ACCESS_DENIED;
   }
 
-  uint64_t used_xuid = (data.xuid != uint64_t(-1) && data.xuid != 0) ? uint64_t(data.xuid) : xuid;
   auto header_path =
-      ResolvePackageHeaderPath(data.file_name(), used_xuid, data.title_id, data.content_type);
+      ResolvePackageHeaderPath(data.file_name(), package_xuid, data.title_id, data.content_type);
   std::error_code ec2;
   bool header_removed = std::filesystem::remove(header_path, ec2);
 

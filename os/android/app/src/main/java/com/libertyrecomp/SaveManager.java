@@ -18,15 +18,18 @@ import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.ZipEntry;
@@ -52,7 +55,10 @@ final class SaveManager {
     static final String SAVES_TYPE_DIR = "00000001";
     static final String HEADERS_DIR = "Headers";
     static final String THUMBNAIL_NAME = "__thumbnail.png";
-    static final String DEFAULT_XUID = "B13EBABEBABEBABE";
+    static final String SHARED_XUID = "0000000000000000";
+    private static final String IDENTITY_NAME = "liberty_live_identity.bin";
+    private static final byte[] IDENTITY_MAGIC = {'L', 'B', 'R', 'L', 'I', 'V', 'E', 0};
+    private static final int IDENTITY_V1_SIZE = 88;
 
     // XCONTENT_AGGREGATE_DATA layout (verified from content_manager.h + types.h):
     //   +0x000 (4)   be<uint32_t> device_id
@@ -80,10 +86,12 @@ final class SaveManager {
     private static final long MAX_ENTRY_BYTES = 16L * 1024 * 1024;
     private static final int MAX_ZIP_ENTRIES = 256;
     private static final Pattern XUID_PATTERN = Pattern.compile("^[0-9A-Fa-f]{16}$");
+    private static final Pattern SAVE_SLOT_PATTERN = Pattern.compile("SGTA4(?:0[0-9]|1[0-2])");
+    private static final Pattern SLOT_NAME_PATTERN = Pattern.compile("[A-Za-z0-9_-][A-Za-z0-9._-]{0,41}");
     private static final Pattern SLOT_PATH_PATTERN = Pattern.compile(
-            "^(?:[0-9A-Fa-f]{16}/)?(?:545407[Ff]2/)?(?:LibertySave/)?00000001/([^/]+)/(.+)$");
+            "(?i)^(?:[0-9a-f]{16}/)?(?:545407f2/)?(?:LibertySave/)?00000001/([^/]+)/([^/]+)$");
     private static final Pattern HEADER_PATH_PATTERN = Pattern.compile(
-            "^(?:[0-9A-Fa-f]{16}/)?(?:545407[Ff]2/)?(?:LibertySave/)?Headers/00000001/([^/]+)\\.header$");
+            "(?i)^(?:[0-9a-f]{16}/)?(?:545407f2/)?(?:LibertySave/)?Headers/00000001/([^/]+)\\.header$");
     private static final Pattern SHORT_SLOT_PATTERN = Pattern.compile("^([^/]+)/([^/]+)$");
 
     private SaveManager() {}
@@ -196,7 +204,20 @@ final class SaveManager {
     }
 
     static File savesRoot(File dataRoot) {
+        return configuredRoot(dataRoot, "saved_game_root");
+    }
+
+    private static File defaultSavesRoot(File dataRoot) {
         return new File(dataRoot, "LibertyRecomp/saves");
+    }
+
+    private static File configuredRoot(File dataRoot, String key) {
+        String prefix = "--" + key + "=";
+        String value = "";
+        for (String arg : LibertyActivity.readArguments(new File(dataRoot, "args.txt"))) {
+            if (arg.startsWith(prefix)) value = arg.substring(prefix.length());
+        }
+        return value.isEmpty() ? defaultSavesRoot(dataRoot) : new File(value);
     }
 
     static File backupRoot(File dataRoot) {
@@ -214,7 +235,7 @@ final class SaveManager {
         if (children != null) {
             for (File child : children) {
                 if (child.isDirectory() && XUID_PATTERN.matcher(child.getName()).matches()) {
-                    out.add(child.getName().toUpperCase(Locale.ROOT));
+                    out.add(child.getName());
                 }
             }
         }
@@ -222,92 +243,67 @@ final class SaveManager {
         return out;
     }
 
-    /** Picks the active profile XUID on this device, falling back to ReXGlue's default offline XUID. */
+    /** Uses the same persisted profile as ReXGlue. A fresh install gets its XUID on first Play. */
     static String resolveTargetXuid(File dataRoot) {
-        File root = savesRoot(dataRoot);
-        File[] children = root.listFiles();
-        String bestWithSaves = null;
-        long bestSavesMtime = -1L;
-        String bestTitleDir = null;
-        long bestTitleMtime = -1L;
-        String bestAnyXuid = null;
-        long bestAnyMtime = -1L;
-
-        if (children != null) {
-            for (File child : children) {
-                if (!child.isDirectory() || !XUID_PATTERN.matcher(child.getName()).matches()) {
-                    continue;
+        File identity = new File(configuredRoot(dataRoot, "user_data_root"), IDENTITY_NAME);
+        if (identity.length() >= IDENTITY_V1_SIZE) {
+            try (InputStream in = new FileInputStream(identity)) {
+                // IdentityDisk v1 on Android arm64. Read only through machine_id.
+                byte[] prefix = new byte[32];
+                new java.io.DataInputStream(in).readFully(prefix);
+                ByteBuffer bytes = ByteBuffer.wrap(prefix).order(ByteOrder.LITTLE_ENDIAN);
+                long xuid = bytes.getLong(16);
+                if (java.util.Arrays.equals(IDENTITY_MAGIC, java.util.Arrays.copyOf(prefix, 8))
+                        && bytes.getInt(8) == 1 && xuid != 0 && bytes.getLong(24) != 0) {
+                    return String.format(Locale.ROOT, "%016X", xuid);
                 }
-                String name = child.getName().toUpperCase(Locale.ROOT);
-                long mtime = child.lastModified();
-                if (mtime > bestAnyMtime) {
-                    bestAnyMtime = mtime;
-                    bestAnyXuid = name;
-                }
-                File titleDir = new File(child, TITLE_DIR);
-                if (titleDir.isDirectory()) {
-                    if (titleDir.lastModified() > bestTitleMtime) {
-                        bestTitleMtime = titleDir.lastModified();
-                        bestTitleDir = name;
-                    }
-                    File contentDir = new File(titleDir, SAVES_TYPE_DIR);
-                    File[] slots = contentDir.listFiles();
-                    if (slots != null && slots.length > 0 && contentDir.lastModified() > bestSavesMtime) {
-                        bestSavesMtime = contentDir.lastModified();
-                        bestWithSaves = name;
-                    }
-                }
+            } catch (IOException e) {
+                Log.w(TAG, "Could not read the local save profile", e);
             }
         }
-        if (bestWithSaves != null) return bestWithSaves;
-        if (bestTitleDir != null) return bestTitleDir;
-        if (bestAnyXuid != null) return bestAnyXuid;
-        return DEFAULT_XUID;
+        return SHARED_XUID;
     }
 
     static List<SaveSlotInfo> listSaves(File dataRoot) {
         List<SaveSlotInfo> out = new ArrayList<>();
         for (String xuid : listXuids(dataRoot)) {
-            File title = titleRoot(dataRoot, xuid);
-            File contentRoot = new File(title, SAVES_TYPE_DIR);
-            File headersRoot = new File(new File(title, HEADERS_DIR), SAVES_TYPE_DIR);
-            File[] slotDirs = contentRoot.listFiles();
-            if (slotDirs == null) continue;
-            for (File slotDir : slotDirs) {
-                if (!slotDir.isDirectory() || slotDir.getName().startsWith(".")) continue;
-                String slotName = slotDir.getName();
-                File payload = findPayloadFile(slotDir, slotName);
-                if (payload == null || !payload.isFile()) continue;
-                File thumb = new File(slotDir, THUMBNAIL_NAME);
-                File headerFile = new File(headersRoot, slotName + ".header");
-                String displayName = slotName;
-                boolean hasHeader = false;
-                if (headerFile.isFile()) {
-                    try {
-                        byte[] raw = readAllBytesLimited(headerFile, MAX_ENTRY_BYTES);
-                        ParsedHeader parsed = parseHeader(raw);
-                        if (parsed != null) {
-                            hasHeader = true;
-                            if (!parsed.displayName.isEmpty()) {
-                                displayName = parsed.displayName;
-                            }
-                        }
-                    } catch (IOException e) {
-                        Log.w(TAG, "Failed to read header " + headerFile, e);
-                    }
-                }
-                String episode = inferEpisodeTag(slotName, displayName);
-                out.add(new SaveSlotInfo(
-                        xuid, slotName, displayName, episode,
-                        payload.length(), payload.lastModified(),
-                        hasHeader, thumb.isFile(),
-                        slotDir, payload, thumb, headerFile));
-            }
+            out.addAll(listSaves(titleRoot(dataRoot, xuid), xuid));
         }
-        Collections.sort(out, (a, b) -> {
+        out.sort((a, b) -> {
             int cmp = Long.compare(b.modifiedMs, a.modifiedMs);
             return cmp != 0 ? cmp : a.slotName.compareToIgnoreCase(b.slotName);
         });
+        return out;
+    }
+
+    private static List<SaveSlotInfo> listSaves(File title, String xuid) {
+        List<SaveSlotInfo> out = new ArrayList<>();
+        File contentRoot = new File(title, SAVES_TYPE_DIR);
+        File headersRoot = new File(new File(title, HEADERS_DIR), SAVES_TYPE_DIR);
+        File[] slotDirs = contentRoot.listFiles();
+        if (slotDirs == null) return out;
+        for (File slotDir : slotDirs) {
+            String slotName = slotDir.getName();
+            if (!slotDir.isDirectory() || !SLOT_NAME_PATTERN.matcher(slotName).matches()) continue;
+            File thumb = new File(slotDir, THUMBNAIL_NAME);
+            File headerFile = new File(headersRoot, slotName + ".header");
+            String displayName = slotName;
+            ParsedHeader parsed = null;
+            if (headerFile.isFile()) {
+                try {
+                    parsed = parseHeader(readAllBytesLimited(headerFile, MAX_ENTRY_BYTES));
+                    if (parsed != null && !parsed.displayName.isEmpty()) displayName = parsed.displayName;
+                } catch (IOException e) {
+                    Log.w(TAG, "Failed to read header " + headerFile, e);
+                }
+            }
+            File payload = findPayloadFile(slotDir, slotName, parsed);
+            if (payload == null || payload.length() == 0) continue;
+            String episode = inferEpisodeTag(slotName, displayName);
+            out.add(new SaveSlotInfo(xuid, slotName, displayName, episode,
+                    payload.length(), payload.lastModified(), parsed != null, thumb.isFile(),
+                    slotDir, payload, thumb, headerFile));
+        }
         return out;
     }
 
@@ -327,7 +323,7 @@ final class SaveManager {
 
         Map<String, SaveSlotInfo> existing = new LinkedHashMap<>();
         for (SaveSlotInfo info : listSaves(dataRoot)) {
-            if (info.xuid.equalsIgnoreCase(targetXuid)) {
+            if (info.xuid.equals(targetXuid)) {
                 existing.put(info.slotName, info);
             }
         }
@@ -361,21 +357,15 @@ final class SaveManager {
         return sp > 0 ? label.substring(0, sp).trim() : label.trim();
     }
 
-    static File findPayloadFile(File slotDir, String slotName) {
+    private static File findPayloadFile(File slotDir, String slotName, ParsedHeader header) {
         File exact = new File(slotDir, slotName);
         if (exact.isFile()) return exact;
-        File[] files = slotDir.listFiles();
-        if (files == null) return null;
-        File candidate = null;
-        for (File f : files) {
-            if (!f.isFile() || THUMBNAIL_NAME.equals(f.getName()) || f.getName().startsWith(".")) {
-                continue;
-            }
-            if (candidate == null || f.length() > candidate.length()) {
-                candidate = f;
-            }
+        if (header != null && isSafeSingleSegment(header.fileName)
+                && !THUMBNAIL_NAME.equals(header.fileName)) {
+            File named = new File(slotDir, header.fileName);
+            if (named.isFile()) return named;
         }
-        return candidate;
+        return null;
     }
 
     static String inferEpisodeTag(String slotName, String displayName) {
@@ -445,17 +435,32 @@ final class SaveManager {
         return copy;
     }
 
-    static long parseXuidHex(String xuid) {
-        if (xuid == null || !XUID_PATTERN.matcher(xuid).matches()) {
-            return Long.parseUnsignedLong(DEFAULT_XUID, 16);
-        }
-        return Long.parseUnsignedLong(xuid, 16);
-    }
-
     static void exportToZip(List<SaveSlotInfo> slots, OutputStream out, String appVersion)
             throws IOException {
         if (slots == null || slots.isEmpty()) {
             throw new IOException("no saves selected to export");
+        }
+        Set<String> names = new HashSet<>();
+        List<ArchiveSlot> archiveSlots = new ArrayList<>();
+        long totalBytes = 0;
+        int entryCount = 1;
+        for (SaveSlotInfo slot : slots) {
+            if (!names.add(slot.slotName.toUpperCase(Locale.ROOT))) {
+                throw new IOException("duplicate save slot: " + slot.slotName);
+            }
+            ArchiveSlot archiveSlot = readLocalSlot(slot);
+            archiveSlots.add(archiveSlot);
+            totalBytes += archiveSlot.payloadBytes.length + archiveSlot.headerBytes.length;
+            entryCount += 2;
+            if (archiveSlot.thumbnailBytes != null) {
+                totalBytes += archiveSlot.thumbnailBytes.length;
+                entryCount++;
+            }
+            for (byte[] extra : archiveSlot.extraFiles.values()) totalBytes += extra.length;
+            entryCount += archiveSlot.extraFiles.size();
+            if (totalBytes > MAX_ZIP_BYTES || entryCount > MAX_ZIP_ENTRIES) {
+                throw new IOException("save archive exceeds size limit");
+            }
         }
         try (ZipOutputStream zip = new ZipOutputStream(out)) {
             JSONObject manifest = new JSONObject();
@@ -468,29 +473,20 @@ final class SaveManager {
             } catch (JSONException ignored) {
             }
 
-            for (SaveSlotInfo slot : slots) {
-                if (!slot.hasHeader || slot.headerFile == null || !slot.headerFile.isFile()) {
-                    throw new IOException("missing header file for " + slot.slotName);
+            for (int i = 0; i < slots.size(); i++) {
+                SaveSlotInfo slot = slots.get(i);
+                ArchiveSlot archiveSlot = archiveSlots.get(i);
+                String prefix = SAVES_TYPE_DIR + "/" + slot.slotName + "/";
+                writeZipBytesEntry(zip, prefix + slot.slotName, archiveSlot.payloadBytes);
+                if (archiveSlot.thumbnailBytes != null) {
+                    writeZipBytesEntry(zip, prefix + THUMBNAIL_NAME, archiveSlot.thumbnailBytes);
                 }
-                if (slot.payloadFile == null || !slot.payloadFile.isFile()) {
-                    throw new IOException("missing save payload for " + slot.slotName);
-                }
-
-                // Write all files from slot directory except symlinks/hidden files.
-                File[] slotFiles = slot.slotDir.listFiles();
-                if (slotFiles != null) {
-                    for (File file : slotFiles) {
-                        if (!file.isFile() || file.getName().startsWith(".")) continue;
-                        String entryName = SAVES_TYPE_DIR + "/" + slot.slotName + "/" + file.getName();
-                        writeZipFileEntry(zip, entryName, file);
-                    }
+                for (Map.Entry<String, byte[]> extra : archiveSlot.extraFiles.entrySet()) {
+                    writeZipBytesEntry(zip, prefix + extra.getKey(), extra.getValue());
                 }
 
-                // Write header with account XUID stripped so backups carry no identity.
-                byte[] rawHeader = readAllBytesLimited(slot.headerFile, MAX_ENTRY_BYTES);
-                byte[] cleanHeader = patchHeader(rawHeader, slot.slotName, 0L);
                 writeZipBytesEntry(zip, HEADERS_DIR + "/" + SAVES_TYPE_DIR + "/"
-                        + slot.slotName + ".header", cleanHeader);
+                        + slot.slotName + ".header", patchHeader(archiveSlot.headerBytes, slot.slotName, 0L));
 
                 try {
                     JSONObject item = new JSONObject();
@@ -507,9 +503,29 @@ final class SaveManager {
                 manifest.put("slots", slotArray);
             } catch (JSONException ignored) {
             }
-            writeZipBytesEntry(zip, MANIFEST_NAME,
-                    manifest.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] manifestBytes = manifest.toString().getBytes(StandardCharsets.UTF_8);
+            if (totalBytes + manifestBytes.length > MAX_ZIP_BYTES) throw new IOException("save archive exceeds size limit");
+            writeZipBytesEntry(zip, MANIFEST_NAME, manifestBytes);
         }
+    }
+
+    private static ArchiveSlot readLocalSlot(SaveSlotInfo slot) throws IOException {
+        Map<String, byte[]> files = new LinkedHashMap<>();
+        File[] children = slot.slotDir.listFiles();
+        if (children == null) throw new IOException("cannot read save slot " + slot.slotName);
+        long totalBytes = 0;
+        for (File file : children) {
+            if (!isSafeSingleSegment(file.getName())
+                    || !Files.isRegularFile(file.toPath(), LinkOption.NOFOLLOW_LINKS)) continue;
+            byte[] data = readAllBytesLimited(file, MAX_ENTRY_BYTES);
+            totalBytes += data.length;
+            if (totalBytes > MAX_ZIP_BYTES || files.size() >= MAX_ZIP_ENTRIES) {
+                throw new IOException("save slot exceeds size limit: " + slot.slotName);
+            }
+            files.put(file.getName(), data);
+        }
+        byte[] header = slot.headerFile.isFile() ? readAllBytesLimited(slot.headerFile, MAX_ENTRY_BYTES) : null;
+        return validateSlot(slot.slotName, files, header);
     }
 
     /**
@@ -525,52 +541,43 @@ final class SaveManager {
             ZipEntry entry;
             byte[] buf = new byte[16 * 1024];
             while ((entry = zip.getNextEntry()) != null) {
-                if (entry.isDirectory()) continue;
                 entryCount++;
                 if (entryCount > MAX_ZIP_ENTRIES) {
                     throw new IOException("archive contains too many entries");
                 }
                 String name = entry.getName().replace('\\', '/');
-                while (name.startsWith("/")) name = name.substring(1);
-                if (name.isEmpty() || name.contains("..") || name.startsWith("__MACOSX/")) {
-                    continue;
-                }
-                String baseName = name.substring(name.lastIndexOf('/') + 1);
-                if (baseName.startsWith(".") || MANIFEST_NAME.equals(name)) {
-                    continue;
+                if (name.startsWith("/") || name.matches("(?:^|.*/)\\.{1,2}(?:/.*|$)")) {
+                    throw new IOException("invalid ZIP path: " + name);
                 }
 
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                String relative = archiveRelativePath(name);
+                Matcher headerMatch = HEADER_PATH_PATTERN.matcher(relative);
+                Matcher slotMatch = SLOT_PATH_PATTERN.matcher(relative);
+                Matcher shortMatch = SHORT_SLOT_PATTERN.matcher(relative);
+                boolean isHeader = !entry.isDirectory() && headerMatch.matches();
+                boolean isSlot = !entry.isDirectory() && (slotMatch.matches() || shortMatch.matches());
+                ByteArrayOutputStream baos = isHeader || isSlot ? new ByteArrayOutputStream() : null;
+                long entryBytes = 0;
                 int read;
                 while ((read = zip.read(buf)) > 0) {
                     totalBytes += read;
-                    if (baos.size() + read > MAX_ENTRY_BYTES || totalBytes > MAX_ZIP_BYTES) {
+                    entryBytes += read;
+                    if (entryBytes > MAX_ENTRY_BYTES || totalBytes > MAX_ZIP_BYTES) {
                         throw new IOException("save archive exceeds size limit");
                     }
-                    baos.write(buf, 0, read);
+                    if (baos != null) baos.write(buf, 0, read);
                 }
-                byte[] data = baos.toByteArray();
-
-                Matcher headerMatch = HEADER_PATH_PATTERN.matcher(name);
-                if (headerMatch.matches()) {
-                    headers.put(headerMatch.group(1), data);
-                    continue;
-                }
-                Matcher slotMatch = SLOT_PATH_PATTERN.matcher(name);
-                if (slotMatch.matches()) {
-                    String slot = slotMatch.group(1);
-                    String relFile = slotMatch.group(2);
-                    if (!relFile.contains("/")) {
-                        slotFiles.computeIfAbsent(slot, k -> new LinkedHashMap<>()).put(relFile, data);
+                if (isHeader) {
+                    if (headers.putIfAbsent(headerMatch.group(1), baos.toByteArray()) != null) {
+                        throw new IOException("duplicate save header: " + name);
                     }
-                    continue;
-                }
-                Matcher shortMatch = SHORT_SLOT_PATTERN.matcher(name);
-                if (shortMatch.matches()) {
-                    String first = shortMatch.group(1);
-                    String second = shortMatch.group(2);
-                    if (!HEADERS_DIR.equalsIgnoreCase(first)) {
-                        slotFiles.computeIfAbsent(first, k -> new LinkedHashMap<>()).put(second, data);
+                } else if (isSlot) {
+                    Matcher match = slotMatch.matches() ? slotMatch : shortMatch;
+                    String file = match.group(2);
+                    if (!isSafeSingleSegment(file)) continue;
+                    Map<String, byte[]> files = slotFiles.computeIfAbsent(match.group(1), k -> new LinkedHashMap<>());
+                    if (files.putIfAbsent(file, baos.toByteArray()) != null) {
+                        throw new IOException("duplicate save file: " + name);
                     }
                 }
             }
@@ -581,90 +588,109 @@ final class SaveManager {
         }
 
         List<ArchiveSlot> validated = new ArrayList<>();
+        Set<String> names = new HashSet<>();
         for (Map.Entry<String, Map<String, byte[]>> e : slotFiles.entrySet()) {
             String slotName = e.getKey();
-            if (!isSafeSingleSegment(slotName)) {
-                throw new IOException("invalid save slot name: " + slotName);
-            }
-            Map<String, byte[]> files = e.getValue();
-            byte[] headerBytes = headers.get(slotName);
-            if (headerBytes == null) {
-                throw new IOException("missing header for slot " + slotName);
-            }
-            ParsedHeader parsed = parseHeader(headerBytes);
-            if (parsed == null) {
-                throw new IOException("invalid Xbox 360 save header for slot " + slotName);
-            }
-
-            // Prefer file named <slotName> or header's fileName; verify non-empty payload.
-            byte[] payload = files.get(slotName);
-            String matchedPayloadKey = slotName;
-            if (payload == null && !parsed.fileName.isEmpty()) {
-                payload = files.get(parsed.fileName);
-                matchedPayloadKey = parsed.fileName;
-            }
-            if (payload == null || payload.length == 0) {
-                throw new IOException("missing or empty save data file for slot " + slotName);
-            }
-
-            byte[] thumb = files.get(THUMBNAIL_NAME);
-            if (thumb != null && thumb.length > 0 && !looksLikeImage(thumb)) {
-                throw new IOException("corrupted thumbnail in slot " + slotName);
-            }
-
-            Map<String, byte[]> extras = new LinkedHashMap<>();
-            for (Map.Entry<String, byte[]> f : files.entrySet()) {
-                String fname = f.getKey();
-                if (!fname.equals(matchedPayloadKey) && !THUMBNAIL_NAME.equals(fname)) {
-                    extras.put(fname, f.getValue());
-                }
-            }
-
-            validated.add(new ArchiveSlot(
-                    slotName, payload, headerBytes, thumb, extras, parsed,
-                    inferEpisodeTag(slotName, parsed.displayName)));
+            if (!headers.containsKey(slotName) && !SAVE_SLOT_PATTERN.matcher(slotName).matches()
+                    && !e.getValue().containsKey(slotName)) continue;
+            if (!names.add(slotName.toUpperCase(Locale.ROOT))) throw new IOException("duplicate slot " + slotName);
+            validated.add(validateSlot(slotName, e.getValue(), headers.get(slotName)));
         }
+        if (validated.isEmpty()) throw new IOException("no GTA IV Xbox 360 save folders found in archive");
 
         Collections.sort(validated, (a, b) -> a.slotName.compareToIgnoreCase(b.slotName));
-        String sourceType = headers.size() > 0 ? "LibertyRecomp Save ZIP" : "Unknown";
-        return new ImportPlan(validated, sourceType);
+        return new ImportPlan(validated, "LibertyRecomp Save ZIP");
+    }
+
+    private static String archiveRelativePath(String path) {
+        String wrapped = "/" + path;
+        int saves = wrapped.toLowerCase(Locale.ROOT).lastIndexOf("/saves/");
+        return saves >= 0 ? wrapped.substring(saves + "/saves/".length()) : path;
+    }
+
+    private static ArchiveSlot validateSlot(String slotName, Map<String, byte[]> files, byte[] headerBytes)
+            throws IOException {
+        if (!SLOT_NAME_PATTERN.matcher(slotName).matches()) throw new IOException("invalid save slot: " + slotName);
+        ParsedHeader parsed = parseHeader(headerBytes);
+        if (headerBytes != null && parsed == null) throw new IOException("invalid header for slot " + slotName);
+
+        String payloadName = slotName;
+        if (!files.containsKey(payloadName) && parsed != null && !THUMBNAIL_NAME.equals(parsed.fileName)) {
+            payloadName = parsed.fileName;
+        }
+        byte[] payload = files.get(payloadName);
+        if (payload == null || payload.length == 0) throw new IOException("missing save data for slot " + slotName);
+        if (parsed == null) {
+            if (!SAVE_SLOT_PATTERN.matcher(slotName).matches() || !looksLikeXboxSave(payload)) {
+                throw new IOException("missing header for slot " + slotName);
+            }
+            headerBytes = patchHeader(new byte[HEADER_SIZE], slotName, 0L);
+            byte[] displayName = slotName.getBytes(StandardCharsets.UTF_16BE);
+            System.arraycopy(displayName, 0, headerBytes, OFF_DISPLAY_NAME, displayName.length);
+            parsed = parseHeader(headerBytes);
+        }
+
+        Map<String, byte[]> extras = new LinkedHashMap<>(files);
+        extras.remove(payloadName);
+        byte[] thumbnail = extras.remove(THUMBNAIL_NAME);
+        if (thumbnail != null && !looksLikeImage(thumbnail)) thumbnail = null;
+        return new ArchiveSlot(slotName, payload, headerBytes, thumbnail, extras, parsed,
+                inferEpisodeTag(slotName, parsed.displayName));
+    }
+
+    private static boolean looksLikeXboxSave(byte[] payload) {
+        if (payload.length < 0x38) return false;
+        ByteBuffer data = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN);
+        return data.getInt(0) == 0x38 && data.getInt(4) == payload.length
+                && data.getLong(12) == 0x53415645424c4f43L && payload[20] == 'K';
     }
 
     /**
      * Imports validated save slots into {@code targetXuid}, adapting XUID and
      * slot filenames in headers, and backing up any overwritten existing slots first.
      */
-    static ImportOutcome executeImport(File dataRoot, String targetXuid, List<ArchiveSlot> slots,
+    static synchronized ImportOutcome executeImport(File dataRoot, String targetXuid, List<ArchiveSlot> slots,
                                        String singleTargetSlotOverride, String appVersion)
             throws IOException {
         if (slots == null || slots.isEmpty()) {
             throw new IOException("nothing to import");
         }
-        String effectiveXuid = XUID_PATTERN.matcher(targetXuid).matches()
-                ? targetXuid.toUpperCase(Locale.ROOT)
-                : DEFAULT_XUID;
-        long xuidVal = parseXuidHex(effectiveXuid);
+        if (targetXuid == null || !XUID_PATTERN.matcher(targetXuid).matches()) {
+            throw new IOException("invalid save profile");
+        }
+        String effectiveXuid = targetXuid.toUpperCase(Locale.ROOT);
+        long xuidVal = Long.parseUnsignedLong(effectiveXuid, 16);
+        File title = titleRoot(dataRoot, effectiveXuid);
+        File contentRoot = new File(title, SAVES_TYPE_DIR);
+        File headersRoot = new File(new File(title, HEADERS_DIR), SAVES_TYPE_DIR);
 
         // Identify existing slots that would be overwritten, and back them up first.
         List<SaveSlotInfo> toBackup = new ArrayList<>();
         Map<String, SaveSlotInfo> existingBySlot = new LinkedHashMap<>();
-        for (SaveSlotInfo cur : listSaves(dataRoot)) {
-            if (cur.xuid.equalsIgnoreCase(effectiveXuid)) {
-                existingBySlot.put(cur.slotName, cur);
-            }
+        for (SaveSlotInfo cur : listSaves(title, effectiveXuid)) {
+            existingBySlot.put(cur.slotName, cur);
         }
-        for (int i = 0; i < slots.size(); ++i) {
+        Map<String, ArchiveSlot> destinations = new LinkedHashMap<>();
+        Set<String> names = new HashSet<>();
+        for (ArchiveSlot slot : slots) {
             String dstSlot = (slots.size() == 1 && singleTargetSlotOverride != null
                     && !singleTargetSlotOverride.isEmpty())
-                    ? singleTargetSlotOverride
-                    : slots.get(i).slotName;
-            if (!isSafeSingleSegment(dstSlot)) {
+                    ? singleTargetSlotOverride : slot.slotName;
+            if (!SLOT_NAME_PATTERN.matcher(dstSlot).matches()) {
                 throw new IOException("invalid target slot: " + dstSlot);
             }
-            SaveSlotInfo existing = existingBySlot.get(dstSlot);
-            if (existing != null && !toBackup.contains(existing)) {
-                toBackup.add(existing);
+            if (!names.add(dstSlot.toUpperCase(Locale.ROOT))
+                    || slot.extraFiles.keySet().stream().anyMatch(dstSlot::equalsIgnoreCase)) {
+                throw new IOException("save file collision for target slot " + dstSlot);
             }
+            SaveSlotInfo existing = existingBySlot.get(dstSlot);
+            if (existing != null) {
+                toBackup.add(existing);
+            } else if (Files.exists(new File(contentRoot, dstSlot).toPath(), LinkOption.NOFOLLOW_LINKS)
+                    || Files.exists(new File(headersRoot, dstSlot + ".header").toPath(), LinkOption.NOFOLLOW_LINKS)) {
+                throw new IOException("cannot back up existing slot " + dstSlot);
+            }
+            destinations.put(dstSlot, slot);
         }
 
         File backupFile = null;
@@ -675,76 +701,76 @@ final class SaveManager {
             }
             String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
             String suffix = toBackup.size() == 1 ? toBackup.get(0).slotName : (toBackup.size() + "slots");
-            backupFile = new File(backupsDir, "auto-backup-" + stamp + "-" + suffix + ".zip");
+            backupFile = Files.createTempFile(backupsDir.toPath(), "auto-backup-" + stamp + "-" + suffix + "-", ".zip").toFile();
             try (OutputStream bos = new FileOutputStream(backupFile)) {
                 exportToZip(toBackup, bos, appVersion);
-            }
-        }
-
-        File title = titleRoot(dataRoot, effectiveXuid);
-        File contentRoot = new File(title, SAVES_TYPE_DIR);
-        File headersRoot = new File(new File(title, HEADERS_DIR), SAVES_TYPE_DIR);
-        if (!contentRoot.isDirectory() && !contentRoot.mkdirs()) {
-            throw new IOException("cannot create " + contentRoot);
-        }
-        if (!headersRoot.isDirectory() && !headersRoot.mkdirs()) {
-            throw new IOException("cannot create " + headersRoot);
-        }
-
-        int imported = 0;
-        for (int i = 0; i < slots.size(); ++i) {
-            ArchiveSlot src = slots.get(i);
-            String dstSlot = (slots.size() == 1 && singleTargetSlotOverride != null
-                    && !singleTargetSlotOverride.isEmpty())
-                    ? singleTargetSlotOverride
-                    : src.slotName;
-
-            File staging = new File(contentRoot, ".import_" + dstSlot + "_" + System.nanoTime());
-            deleteRecursively(staging);
-            if (!staging.mkdirs()) {
-                throw new IOException("cannot create staging dir " + staging);
-            }
-            try {
-                writeBytes(new File(staging, dstSlot), src.payloadBytes);
-                if (src.thumbnailBytes != null && src.thumbnailBytes.length > 0) {
-                    writeBytes(new File(staging, THUMBNAIL_NAME), src.thumbnailBytes);
-                }
-                for (Map.Entry<String, byte[]> extra : src.extraFiles.entrySet()) {
-                    if (isSafeSingleSegment(extra.getKey())) {
-                        writeBytes(new File(staging, extra.getKey()), extra.getValue());
-                    }
-                }
-
-                byte[] adaptedHeader = patchHeader(src.headerBytes, dstSlot, xuidVal);
-                File tmpHeader = new File(headersRoot, "." + dstSlot + ".header.tmp");
-                writeBytes(tmpHeader, adaptedHeader);
-
-                File finalSlotDir = new File(contentRoot, dstSlot);
-                deleteRecursively(finalSlotDir);
-                if (!staging.renameTo(finalSlotDir)) {
-                    copyDirectory(staging, finalSlotDir);
-                    deleteRecursively(staging);
-                }
-
-                File finalHeader = new File(headersRoot, dstSlot + ".header");
-                if (finalHeader.exists() && !finalHeader.delete()) {
-                    throw new IOException("cannot replace " + finalHeader);
-                }
-                if (!tmpHeader.renameTo(finalHeader)) {
-                    throw new IOException("cannot write " + finalHeader);
-                }
-                imported++;
             } catch (IOException e) {
-                deleteRecursively(staging);
+                Files.deleteIfExists(backupFile.toPath());
                 throw e;
             }
         }
-        return new ImportOutcome(imported, toBackup.size(), effectiveXuid, backupFile);
+
+        Files.createDirectories(contentRoot.toPath());
+        Files.createDirectories(headersRoot.toPath());
+        File staging = Files.createTempDirectory(title.toPath(), ".import-").toFile();
+        Map<File, File> moves = new LinkedHashMap<>();
+        boolean keepStaging = false;
+        try {
+            for (Map.Entry<String, ArchiveSlot> entry : destinations.entrySet()) {
+                String dstSlot = entry.getKey();
+                ArchiveSlot src = entry.getValue();
+                File work = new File(staging, dstSlot);
+                File slotDir = Files.createDirectories(new File(work, "new").toPath()).toFile();
+                writeBytes(new File(slotDir, dstSlot), src.payloadBytes);
+                if (src.thumbnailBytes != null && src.thumbnailBytes.length > 0) {
+                    writeBytes(new File(slotDir, THUMBNAIL_NAME), src.thumbnailBytes);
+                }
+                for (Map.Entry<String, byte[]> extra : src.extraFiles.entrySet()) {
+                    writeBytes(new File(slotDir, extra.getKey()), extra.getValue());
+                }
+                writeBytes(new File(work, "new.header"), patchHeader(src.headerBytes, dstSlot, xuidVal));
+            }
+
+            for (String dstSlot : destinations.keySet()) {
+                File work = new File(staging, dstSlot);
+                File finalSlot = new File(contentRoot, dstSlot);
+                File finalHeader = new File(headersRoot, dstSlot + ".header");
+                if (existingBySlot.containsKey(dstSlot)) {
+                    moveForImport(finalSlot, new File(work, "old"), moves);
+                    if (finalHeader.exists()) {
+                        moveForImport(finalHeader, new File(work, "old.header"), moves);
+                    }
+                }
+                moveForImport(new File(work, "new"), finalSlot, moves);
+                moveForImport(new File(work, "new.header"), finalHeader, moves);
+            }
+        } catch (IOException | RuntimeException e) {
+            List<Map.Entry<File, File>> applied = new ArrayList<>(moves.entrySet());
+            Collections.reverse(applied);
+            for (Map.Entry<File, File> move : applied) {
+                try {
+                    Files.move(move.getValue().toPath(), move.getKey().toPath());
+                } catch (IOException rollbackError) {
+                    e.addSuppressed(rollbackError);
+                    keepStaging = true;
+                }
+            }
+            if (keepStaging) throw new IOException("restore interrupted; original files kept in " + staging, e);
+            throw e;
+        } finally {
+            if (!keepStaging) deleteRecursively(staging);
+        }
+        return new ImportOutcome(destinations.size(), toBackup.size(), effectiveXuid, backupFile);
+    }
+
+    private static void moveForImport(File from, File to, Map<File, File> moves) throws IOException {
+        Files.move(from.toPath(), to.toPath());
+        moves.put(from, to);
     }
 
     private static boolean isSafeSingleSegment(String name) {
         return name != null && !name.isEmpty() && !name.startsWith(".")
-                && !name.contains("/") && !name.contains("\\") && !"..".equals(name);
+                && !name.contains("/") && !name.contains("\\") && !name.contains(":") && name.indexOf(0) < 0;
     }
 
     private static boolean looksLikeImage(byte[] data) {
@@ -780,21 +806,6 @@ final class SaveManager {
         }
     }
 
-    private static void writeZipFileEntry(ZipOutputStream zip, String name, File file)
-            throws IOException {
-        ZipEntry entry = new ZipEntry(name);
-        entry.setTime(file.lastModified());
-        zip.putNextEntry(entry);
-        byte[] buf = new byte[16 * 1024];
-        try (InputStream in = new FileInputStream(file)) {
-            int r;
-            while ((r = in.read(buf)) > 0) {
-                zip.write(buf, 0, r);
-            }
-        }
-        zip.closeEntry();
-    }
-
     private static void writeZipBytesEntry(ZipOutputStream zip, String name, byte[] bytes)
             throws IOException {
         ZipEntry entry = new ZipEntry(name);
@@ -803,25 +814,8 @@ final class SaveManager {
         zip.closeEntry();
     }
 
-    private static void copyDirectory(File src, File dst) throws IOException {
-        if (!dst.isDirectory() && !dst.mkdirs()) {
-            throw new IOException("cannot create " + dst);
-        }
-        File[] children = src.listFiles();
-        if (children == null) return;
-        for (File child : children) {
-            File target = new File(dst, child.getName());
-            if (child.isDirectory()) {
-                copyDirectory(child, target);
-            } else {
-                writeBytes(target, readAllBytesLimited(child, MAX_ENTRY_BYTES));
-            }
-        }
-    }
-
     private static void deleteRecursively(File file) {
-        if (file == null || !file.exists()) return;
-        File[] children = file.listFiles();
+        File[] children = Files.isDirectory(file.toPath(), LinkOption.NOFOLLOW_LINKS) ? file.listFiles() : null;
         if (children != null) {
             for (File child : children) {
                 deleteRecursively(child);

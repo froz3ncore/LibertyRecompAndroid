@@ -1256,7 +1256,7 @@ public class LibertyActivity extends SDLActivity {
     }
 
     /** One argument per line; blank lines and lines starting with '#' are skipped. */
-    private static String[] readArguments(File file) {
+    static String[] readArguments(File file) {
         List<String> arguments = new ArrayList<>();
         if (file.isFile()) {
             try (BufferedReader reader = new BufferedReader(new InputStreamReader(
